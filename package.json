@@ -1,6 +1,6 @@
 {
   "name": "tizen-ambilight-probe",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "packageType": "app",
   "appName": "Ambilight Hardware Probe",
   "appPath": "app/index.html",
