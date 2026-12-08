@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18771;
+const PORT = 18772;
 const os = require('os');
 
 
@@ -201,16 +201,60 @@ function readElfSymbols(filePath) {
   };
 }
 
+let nativeResults = {status:'not run'};
+let nativeBusy = false;
+function runNative(res) {
+  if(nativeBusy){json(res,409,{error:'Native probe already running'});return;}
+  nativeBusy=true;
+  const cp=require('child_process');
+  const path=require('path');
+  const dir=path.join(__dirname,'native');
+  const binary=path.join(dir,'native-probe');
+  const results=[];
+  let tmp=null, executable=binary;
+  function finish(status){
+    if(tmp){try{fs.unlinkSync(executable);}catch(e){}try{fs.rmdirSync(tmp);}catch(e){}}
+    nativeBusy=false;
+    nativeResults={status:status,results:results};
+    stopExport();
+    json(res,200,nativeResults);
+  }
+  try {
+    if(!fs.existsSync(binary)){
+      const encoded=fs.readFileSync(path.join(dir,'native-probe.b64'),'utf8').trim();
+      if(encoded.length>2000000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))throw Error('Invalid helper encoding');
+      const buf=Buffer.from(encoded,'base64');
+      if(buf.length<52||buf.toString('hex',0,4)!=='7f454c46'||buf[4]!==1||buf[5]!==1||buf.readUInt16LE(18)!==40)throw Error('Expected ARM32 ELF');
+      tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ambilight-'));
+      executable=path.join(tmp,'probe');
+      fs.writeFileSync(executable,buf,{mode:448,flag:'wx'});
+    }
+  } catch(e){results.push({stage:'prepare',error:e.message});finish('unavailable');return;}
+  const stages=['hello','0','1','2'];
+  function next(){
+    if(!stages.length){finish('completed');return;}
+    const stage=stages.shift();
+    try {
+      cp.execFile(executable,[stage],{timeout:4000,killSignal:'SIGKILL',maxBuffer:65536},function(err,stdout,stderr){
+        results.push({stage:stage,ok:!err,code:err?err.code:0,signal:err?err.signal:null,error:err?err.message:null,stdout:stdout,stderr:stderr});
+        if(stage==='hello'&&err){finish('execution failed');return;}
+        next();
+      });
+    } catch(e){results.push({stage:stage,error:e.message});finish('execution failed');}
+  }
+  next();
+}
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.4.2',
+    version: '0.5.0',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
     kernel: os.release(),
     nodeAbi: process.versions.modules,
     nativeCaptureTested: false,
+    nativeBridge: nativeResults,
     libraries: [],
     elf: null,
     families: [],
@@ -363,7 +407,7 @@ function stopExport() {
   try {old.server.close();} catch(e) {}
 }
 function state() {
-  return {version:'0.4.2',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
+  return {version:'0.5.0',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
   if (lan) {json(res,200,{status:lan.status,url:lan.url||null,selfTest:lan.selfTest||null});return;}
@@ -381,7 +425,7 @@ function startExport(res) {
     stage='listen';
     const srv=http.createServer(function(req,reply){
       if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
-      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.4.2.json"'});
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.0.json"'});
       reply.end(snapshot);
     });
     const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
@@ -421,14 +465,14 @@ const server=http.createServer(function(req,res){
     res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type'});res.end();return;
   }
   if(req.method==='GET' && path==='/health'){json(res,200,state());return;}
-  if(req.method==='POST' && path==='/export'){
+  if(req.method==='POST' && (path==='/export'||path==='/native')){
     // Only the local TizenBrew HTTP UI may activate LAN export.
     if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed: '+req.headers.origin});return;}
     if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
-    req.resume();startExport(res);return;
+    req.resume();if(path==='/native')runNative(res);else startExport(res);return;
   }
   if(req.method!=='GET'||path!=='/'){json(res,404,{error:'Unknown endpoint'});return;}
   try{json(res,200,makeReport());}catch(e){json(res,500,{error:e.message});}
 });
 server.on('error',function(e){console.error('[Probe] '+e.message);});
-server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.4.2 listening '+PORT);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.0 listening '+PORT);});
