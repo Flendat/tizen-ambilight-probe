@@ -1,7 +1,7 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.1</title>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.2</title>
 <style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:32vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}button:disabled{opacity:.5}#live{height:20vh;overflow:auto;background:#182b3d;padding:12px;white-space:pre-wrap;font:18px monospace}#progress{width:100%;height:14px}#result:focus{outline:3px solid #68dfff}</style></head>
-<body><h1>Ambilight Hardware Probe 0.5.1</h1>
+<body><h1>Ambilight Hardware Probe 0.5.2</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
 <button id="native">Native test</button><button id="cancel">Cancel test</button><button id="export">Export LAN (5 min)</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><section><div id="nativeStatus">Native: waiting for service</div><progress id="progress" max="4" value="0"></progress><div id="live"></div></section><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
@@ -20,10 +20,10 @@ function render(){
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18773/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18773 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18774/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18774 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
 function health(){
  var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
- x.open('GET','http://127.0.0.1:18773/health?t='+Date.now(),true);
+ x.open('GET','http://127.0.0.1:18774/health?t='+Date.now(),true);
  x.timeout=5000;
  x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
  x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
@@ -31,7 +31,7 @@ function health(){
 function exportReport(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
- x.open('POST','http://127.0.0.1:18773/export',true);
+ x.open('POST','http://127.0.0.1:18774/export',true);
  x.setRequestHeader('Content-Type','text/plain');
  x.timeout=15000;
  x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
@@ -41,7 +41,7 @@ function exportReport(){
 var polling=false, wasBusy=false;
 function requestNative(method,path,cb){
  var x=new XMLHttpRequest();
- x.open(method,'http://127.0.0.1:18773/native/'+path,true);
+ x.open(method,'http://127.0.0.1:18774/native/'+path,true);
  x.timeout=5000;
  if(method==='POST')x.setRequestHeader('Content-Type','text/plain');
  x.onload=function(){try{cb(null,JSON.parse(x.responseText));}catch(e){cb(e);}};
