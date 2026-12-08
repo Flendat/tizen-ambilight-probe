@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18776;
+const PORT = 18777;
 const os = require('os');
 
 
@@ -201,16 +201,52 @@ function readElfSymbols(filePath) {
   };
 }
 
+let runtime={status:'not run',checks:[],stage:'idle'};
+function runtimeCheck(name,fn){
+ try{runtime.checks.push({name:name,ok:true,value:fn()});}
+ catch(e){runtime.checks.push({name:name,ok:false,error:String(e.message||e)});}
+}
+function startRuntime(res){
+ if(runtime.status==='running'){json(res,409,runtime);return;}
+ runtime={status:'running',checks:[],stage:'environment'};
+ json(res,202,runtime);
+ setTimeout(function(){
+  ['child_process','path','os','vm'].forEach(function(name){runtimeCheck(name,function(){return typeof require(name);});});
+  runtimeCheck('cwd',function(){return process.cwd();});
+  runtimeCheck('tmpdir',function(){return os.tmpdir();});
+  runtimeCheck('__dirname',function(){return typeof __dirname==='undefined'?null:__dirname;});
+  runtimeCheck('dlopen',function(){return typeof process.dlopen;});
+  runtimeCheck('execFile',function(){return typeof require('child_process').execFile;});
+  runtime.stage='temporary file';
+  try{
+   fs.mkdtemp(require('path').join(os.tmpdir(),'ambilight-check-'),function(err,dir){
+    if(err){runtime.checks.push({name:'mkdtemp',ok:false,error:err.message});finish();return;}
+    runtime.checks.push({name:'mkdtemp',ok:true});
+    const file=require('path').join(dir,'test.txt');
+    fs.writeFile(file,'ambilight-test',{flag:'wx',mode:384},function(e){
+     if(e){runtime.checks.push({name:'write',ok:false,error:e.message});cleanup();return;}
+     fs.readFile(file,'utf8',function(e,data){
+      runtime.checks.push({name:'write/read',ok:!e&&data==='ambilight-test',error:e?e.message:null});cleanup();
+     });
+    });
+    function cleanup(){fs.unlink(file,function(){fs.rmdir(dir,function(e){runtime.checks.push({name:'cleanup',ok:!e,error:e?e.message:null});finish();});});}
+   });
+  }catch(e){runtime.checks.push({name:'temporary file',ok:false,error:e.message});finish();}
+  function finish(){runtime.stage='idle';runtime.status='completed';}
+ },500);
+}
+
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.5.4',
+    version: '0.5.5',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
     kernel: os.release(),
     nodeAbi: process.versions.modules,
     nativeCaptureTested: false,
+    runtime: runtime,
     libraries: [],
     elf: null,
     families: [],
@@ -363,7 +399,7 @@ function stopExport() {
   try {old.server.close();} catch(e) {}
 }
 function state() {
-  return {version:'0.5.4',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
+  return {version:'0.5.5',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
   if (lan) {json(res,200,{status:lan.status,url:lan.url||null,selfTest:lan.selfTest||null});return;}
@@ -381,7 +417,7 @@ function startExport(res) {
     stage='listen';
     const srv=http.createServer(function(req,reply){
       if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
-      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.4.json"'});
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.5.json"'});
       reply.end(snapshot);
     });
     const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
@@ -420,6 +456,11 @@ const server=http.createServer(function(req,res){
   if(req.method==='OPTIONS'){
     res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type'});res.end();return;
   }
+  if(req.method==='GET' && path==='/runtime'){json(res,200,runtime);return;}
+  if(req.method==='POST' && path==='/runtime'){
+    if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
+    req.resume();startRuntime(res);return;
+  }
   if(req.method==='GET' && path==='/health'){json(res,200,state());return;}
   if(req.method==='POST' && path==='/export'){
     // Only the local TizenBrew HTTP UI may activate LAN export.
@@ -431,4 +472,4 @@ const server=http.createServer(function(req,res){
   try{json(res,200,makeReport());}catch(e){json(res,500,{error:e.message});}
 });
 server.on('error',function(e){console.error('[Probe] '+e.message);});
-server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.4 listening '+PORT);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.5 listening '+PORT);});
