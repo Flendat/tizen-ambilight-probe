@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.4.2</title>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.0</title>
 <style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:58vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}</style></head>
-<body><h1>Ambilight Hardware Probe 0.4.2</h1>
+<body><h1>Ambilight Hardware Probe 0.5.0</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
-<button id="export">Export LAN (5 min)</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><pre id="result" tabindex="0">Connecting to service...</pre>
+<button id="native">Native test</button><button id="export">Export LAN (5 min)</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
 var attempts=0, report=null, full=false, out=document.getElementById('result');
 function render(){
@@ -16,14 +16,14 @@ function render(){
  if(l.error)lines.push('  Error: '+l.error);
  if(l.exists&&!l.error){lines.push('  Symbols: '+l.symbolCount+' | VideoMain: '+l.hasVideoMain);lines.push('  ELF: '+l.elfClass+' | Machine: '+l.machine+' | SONAME: '+l.soname); (l.dependencies||[]).forEach(function(d){lines.push('  Dependency: '+d.name+' | '+(d.standardPaths.length?'found':'not in standard paths'));});}
  });
- if(report.error)lines.push('Error: '+report.error);
+ if(report.nativeBridge){lines.unshift('Native bridge: '+report.nativeBridge.status);(report.nativeBridge.results||[]).forEach(function(r){lines.unshift('Native '+r.stage+': '+(r.ok?'OK':'FAILED')+' '+(r.stdout||'')+' '+(r.stderr||'')+' '+(r.error||''));});} if(report.error)lines.push('Error: '+report.error);
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18771/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18771 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18772/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18772 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
 function health(){
  var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
- x.open('GET','http://127.0.0.1:18771/health?t='+Date.now(),true);
+ x.open('GET','http://127.0.0.1:18772/health?t='+Date.now(),true);
  x.timeout=5000;
  x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
  x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
@@ -31,16 +31,26 @@ function health(){
 function exportReport(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
- x.open('POST','http://127.0.0.1:18771/export',true);
+ x.open('POST','http://127.0.0.1:18772/export',true);
  x.setRequestHeader('Content-Type','text/plain');
  x.timeout=15000;
  x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
  x.onerror=function(){status.textContent='Export request failed (network/CORS). Checking health...';health();};x.ontimeout=function(){status.textContent='Export request timed out. Checking health...';health();};
  x.send('export');
 }
+function nativeTest(){
+ var x=new XMLHttpRequest(),status=document.getElementById('exportStatus');
+ status.textContent='Running isolated native loader test...';
+ x.open('POST','http://127.0.0.1:18772/native',true);
+ x.setRequestHeader('Content-Type','text/plain');x.timeout=25000;
+ x.onload=function(){status.textContent=x.responseText;load();};
+ x.onerror=x.ontimeout=function(){status.textContent='Native request failed or timed out';};
+ x.send('test');
+}
+document.getElementById('native').onclick=nativeTest;
 document.getElementById('export').onclick=exportReport;
 document.getElementById('refresh').onclick=function(){attempts=0;load();};
 document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
-document.addEventListener('keydown',function(e){if(e.keyCode===403){exportReport();e.preventDefault();}else if(e.keyCode===40||e.keyCode===38){out.scrollTop+=e.keyCode===40?100:-100;e.preventDefault();}else if(e.keyCode===37||e.keyCode===39){full=!full;render();e.preventDefault();}else if(e.keyCode===13){exportReport();e.preventDefault();}});
+document.addEventListener('keydown',function(e){if(e.keyCode===404){nativeTest();e.preventDefault();}else if(e.keyCode===403){exportReport();e.preventDefault();}else if(e.keyCode===40||e.keyCode===38){out.scrollTop+=e.keyCode===40?100:-100;e.preventDefault();}else if(e.keyCode===37||e.keyCode===39){full=!full;render();e.preventDefault();}else if(e.keyCode===13){exportReport();e.preventDefault();}});
 load();
-</script><p>Remote: Up/Down scroll | Left/Right summary/full | OK export LAN (5 min)</p></body></html>
+</script><p>Remote: Up/Down scroll | Left/Right summary/full | OK export LAN | Green native test</p></body></html>
