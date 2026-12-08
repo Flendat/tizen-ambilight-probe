@@ -3,7 +3,7 @@
 <style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:58vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}#result:focus{outline:3px solid #68dfff}</style></head>
 <body><h1>Ambilight Hardware Probe 0.5.6</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
-<button id="runtime">Runtime test</button><button id="trueTest">True test</button><button id="echoTest">Echo test</button><button id="export">Export LAN (5 min)</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><pre id="result" tabindex="0">Connecting to service...</pre>
+<button id="runtime">Runtime test</button><button id="trueTest">True test</button><button id="echoTest">Echo test</button><button id="export">Export LAN (5 min)</button><button id="close">Close module</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
 var attempts=0, report=null, full=false, out=document.getElementById('result');
 function render(){
@@ -77,14 +77,21 @@ document.getElementById('echoTest').onclick=function(){launchProcess('echo');};
 document.getElementById('export').onclick=exportReport;
 document.getElementById('refresh').onclick=function(){attempts=0;load();};
 document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
-var menu=['refresh','toggle','runtime','trueTest','echoTest','export'].map(function(id){return document.getElementById(id);});
+var menu=['refresh','toggle','runtime','trueTest','echoTest','export','close'].map(function(id){return document.getElementById(id);});
+function closeModule(){
+ var status=document.getElementById('exportStatus');
+ if(history.length>1){history.back();return;}
+ status.textContent='No previous page in history. Use the TV Return key.';
+}
+document.getElementById('close').onclick=closeModule;
 out.tabIndex=0;
 document.addEventListener('keydown',function(e){
  var key=e.keyCode,active=document.activeElement,i=menu.indexOf(active);
+ if(key===10009||key===27){if(history.length>1){e.preventDefault();closeModule();}return;}
  if(key===37||key===39){menu[i<0?0:(i+(key===39?1:menu.length-1))%menu.length].focus();e.preventDefault();}
  else if(key===40){if(i>=0)out.focus();else out.scrollTop+=100;e.preventDefault();}
  else if(key===38){if(active===out&&out.scrollTop>0)out.scrollTop=Math.max(0,out.scrollTop-100);else menu[0].focus();e.preventDefault();}
  else if(key===13){e.preventDefault();if(i>=0&&!e.repeat)active.click();}
 });
 menu[0].focus();load();
-</script><p>Process diagnostics: fixed commands only | Left/Right select | OK activate | Up/Down report</p></body></html>
+</script><p>Process diagnostics: fixed commands only | Left/Right select | OK activate | Up/Down report | Return: close module</p></body></html>
