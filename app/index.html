@@ -1,27 +1,28 @@
 <!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <title>Ambilight Probe</title>
-</head>
-<body style="background:#101820;color:white;font:28px Arial;padding:50px">
-  <h1>Ambilight Hardware Probe</h1>
-  <pre id="result">Connecting to service...</pre>
-  <script>
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', 'http://127.0.0.1:18766/', true);
-
-    xhr.onload = function() {
-      document.getElementById('result').textContent =
-        xhr.responseText;
-    };
-
-    xhr.onerror = function() {
-      document.getElementById('result').textContent =
-        'Service unavailable';
-    };
-
-    xhr.send();
-  </script>
-</body>
-</html>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.3.0</title>
+<style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:70vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}</style></head>
+<body><h1>Ambilight Hardware Probe 0.3.0</h1>
+<button id="refresh">Refresh</button><button id="toggle">Full report</button>
+<pre id="result" tabindex="0">Connecting to service...</pre>
+<script>
+var report=null, full=false, out=document.getElementById('result');
+function render(){
+ if(!report)return;
+ var lines=['Service: '+report.service+' | Version: '+report.version+' | Node: '+report.node+' | '+report.architecture];
+ if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
+ (report.families||[]).forEach(function(f){lines.push(f.family+': '+f.completeSymbols);});
+ (report.captureLibraries||[]).forEach(function(l){
+ lines.push(l.path+' : '+(l.exists?'found':'missing'));
+ if(l.error)lines.push('  Error: '+l.error);
+ if(l.exists&&!l.error){lines.push('  Symbols: '+l.symbolCount+' | VideoMain: '+l.hasVideoMain);lines.push('  '+(l.captureSymbols||[]).join(', '));}
+ });
+ if(report.error)lines.push('Error: '+report.error);
+ out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
+ out.scrollTop=0;
+}
+function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18767/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18767';};x.send();}
+document.getElementById('refresh').onclick=load;
+document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
+document.addEventListener('keydown',function(e){if(e.keyCode===40||e.keyCode===38){out.scrollTop+=e.keyCode===40?100:-100;e.preventDefault();}else if(e.keyCode===37||e.keyCode===39){full=!full;render();e.preventDefault();}else if(e.keyCode===13){load();e.preventDefault();}});
+load();
+</script><p>Remote: Up/Down scroll | Left/Right summary/full | OK refresh</p></body></html>

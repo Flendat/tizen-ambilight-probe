@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18766;
+const PORT = 18767;
 
 const LIBRARY_PATHS = [
   '/usr/lib/libvideoenhance.so',
@@ -176,7 +176,7 @@ function readElfSymbols(filePath) {
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.2.0',
+    version: '0.3.0',
     node: process.version,
     architecture: process.arch,
     libraries: [],
@@ -185,6 +185,34 @@ function makeReport() {
     relatedSymbols: [],
     error: null
   };
+
+  const capturePaths = [
+    '/usr/lib/libvideo-capture.so',
+    '/usr/lib/libvideo-capture.so.0.1.0',
+    '/usr/lib/libvideo-capture-impl-sec.so',
+    '/usr/lib/libvideo-capture-impl-sec.so.0.1.0',
+    '/lib/libvideo-capture.so',
+    '/lib/libvideo-capture-impl-sec.so'
+  ];
+  report.captureLibraries = capturePaths.map(function(path) {
+    const result = { path: path, exists: fs.existsSync(path) };
+    if (!result.exists) return result;
+    try {
+      result.realPath = fs.realpathSync(path);
+      const elf = readElfSymbols(path);
+      result.elfClass = elf.elfClass;
+      result.size = elf.fileSize;
+      result.symbolCount = elf.exportedSymbols.length;
+      result.exportedSymbols = elf.exportedSymbols;
+      result.captureSymbols = elf.exportedSymbols.filter(function(name) {
+        return /secvideo|capture|scaler|ppi|frame|screen|rgb/i.test(name);
+      });
+      result.hasVideoMain = elf.exportedSymbols.indexOf('secvideo_api_capture_video_main') !== -1;
+    } catch (err) {
+      result.error = err.message;
+    }
+    return result;
+  });
 
   let library = null;
 
@@ -214,7 +242,8 @@ function makeReport() {
       class: elf.elfClass,
       endian: elf.endian,
       size: elf.fileSize,
-      symbolCount: elf.exportedSymbols.length
+      symbolCount: elf.exportedSymbols.length,
+      exportedSymbols: elf.exportedSymbols
     };
 
     const exported = new Set(elf.exportedSymbols);
@@ -286,6 +315,6 @@ server.on('error', function(err) {
 
 server.listen(PORT, '127.0.0.1', function() {
   console.log(
-    '[Ambilight Probe] v0.2 running on port ' + PORT
+    '[Ambilight Probe] v0.3 running on port ' + PORT
   );
 });
