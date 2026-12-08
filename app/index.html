@@ -1,15 +1,15 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.4.0</title>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.4.1</title>
 <style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:58vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}</style></head>
-<body><h1>Ambilight Hardware Probe 0.4.0</h1>
+<body><h1>Ambilight Hardware Probe 0.4.1</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
 <button id="export">Export LAN (5 min)</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
-var report=null, full=false, out=document.getElementById('result');
+var attempts=0, report=null, full=false, out=document.getElementById('result');
 function render(){
  if(!report)return;
  var lines=['Service: '+report.service+' | Version: '+report.version+' | Node: '+report.node+' | '+report.architecture];
- lines.push('Kernel: '+report.kernel+' | Node ABI: '+report.nodeAbi); if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
+ lines.push('Kernel: '+report.kernel+' | Node ABI: '+report.nodeAbi); if(report.network)lines.push('Network: '+(report.network.addresses||[]).map(function(a){return a.interface+' '+a.address;}).join(', ')+(report.network.error||'')); if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
  (report.families||[]).forEach(function(f){lines.push(f.family+': '+f.completeSymbols);});
  (report.captureLibraries||[]).forEach(function(l){
  lines.push(l.path+' : '+(l.exists?'found':'missing'));
@@ -20,19 +20,26 @@ function render(){
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18768/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18768';};x.send();}
+function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18770/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18770 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function health(){
+ var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
+ x.open('GET','http://127.0.0.1:18770/health?t='+Date.now(),true);
+ x.timeout=5000;
+ x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
+ x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
+}
 function exportReport(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
- x.open('POST','http://127.0.0.1:18768/export',true);
+ x.open('POST','http://127.0.0.1:18770/export',true);
  x.setRequestHeader('Content-Type','text/plain');
  x.timeout=15000;
- x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC within 5 minutes: '+r.url:r.error;}catch(e){status.textContent=e.message;}};
- x.onerror=x.ontimeout=function(){status.textContent='LAN export unavailable';};
+ x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
+ x.onerror=function(){status.textContent='Export request failed (network/CORS). Checking health...';health();};x.ontimeout=function(){status.textContent='Export request timed out. Checking health...';health();};
  x.send('export');
 }
 document.getElementById('export').onclick=exportReport;
-document.getElementById('refresh').onclick=load;
+document.getElementById('refresh').onclick=function(){attempts=0;load();};
 document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
 document.addEventListener('keydown',function(e){if(e.keyCode===403){exportReport();e.preventDefault();}else if(e.keyCode===40||e.keyCode===38){out.scrollTop+=e.keyCode===40?100:-100;e.preventDefault();}else if(e.keyCode===37||e.keyCode===39){full=!full;render();e.preventDefault();}else if(e.keyCode===13){exportReport();e.preventDefault();}});
 load();
