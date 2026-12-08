@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18772;
+const PORT = 18773;
 const os = require('os');
 
 
@@ -201,60 +201,104 @@ function readElfSymbols(filePath) {
   };
 }
 
-let nativeResults = {status:'not run'};
-let nativeBusy = false;
-function runNative(res) {
-  if(nativeBusy){json(res,409,{error:'Native probe already running'});return;}
-  nativeBusy=true;
-  const cp=require('child_process');
-  const path=require('path');
-  const dir=path.join(__dirname,'native');
-  const binary=path.join(dir,'native-probe');
-  const results=[];
-  let tmp=null, executable=binary;
-  function finish(status){
-    if(tmp){try{fs.unlinkSync(executable);}catch(e){}try{fs.rmdirSync(tmp);}catch(e){}}
-    nativeBusy=false;
-    nativeResults={status:status,results:results};
-    stopExport();
-    json(res,200,nativeResults);
+let nativeResults = {status:'not run',stage:'idle',results:[],log:[]};
+let job = null;
+function nativeState(){
+  return Object.assign({},nativeResults,{elapsedMs:nativeResults.startedAt?(nativeResults.endedAt||Date.now())-nativeResults.startedAt:0,busy:!!job});
+}
+function logNative(stage,message){
+  nativeResults.stage=stage;
+  nativeResults.log.push({ms:Date.now()-nativeResults.startedAt,stage:stage,message:String(message)});
+}
+function finishNative(j,status){
+  if(job!==j)return;
+  clearTimeout(j.watchdog);clearTimeout(j.timer);
+  if(j.tmp&&!j.child){
+    try{if(j.executable)fs.unlinkSync(j.executable);}catch(e){}
+    try{fs.rmdirSync(j.tmp);}catch(e){}
   }
-  try {
-    if(!fs.existsSync(binary)){
+  logNative('finish',status);
+  nativeResults.status=status;nativeResults.endedAt=Date.now();job=null;
+}
+function cancelNative(reason){
+  if(!job)return;
+  const j=job;j.cancelled=true;
+  logNative('cancel',reason);
+  if(j.child){
+    try{j.child.kill('SIGKILL');}catch(e){logNative('kill',e.message);}
+    clearTimeout(j.timer);
+    j.timer=setTimeout(function(){
+      if(job===j){nativeResults.status='blocked';logNative('blocked','Child termination not confirmed; restart service before retry');}
+    },2000);
+  }else finishNative(j,reason);
+}
+function runNative(res){
+  if(job){json(res,409,nativeState());return;}
+  const j={child:null,tmp:null,executable:null,cancelled:false};
+  job=j;nativeResults={status:'running',stage:'queued',startedAt:Date.now(),results:[],log:[]};
+  j.watchdog=setTimeout(function(){if(job===j)cancelNative('watchdog timeout');},22000);
+  json(res,202,nativeState());
+  setTimeout(function(){
+    if(job!==j||j.cancelled)return;
+    let cp,path,buf,stage='child_process';
+    try{
+      logNative(stage,'Loading child_process');
+      cp=require('child_process');
+      if(typeof cp.execFile!=='function')throw Error('execFile unavailable');
+      logNative(stage,'execFile available');
+      stage='path';logNative(stage,'Resolving module path');
+      path=require('path');
+      const dir=path.join(__dirname,'native');
+      stage='base64';logNative(stage,'Reading '+path.join(dir,'native-probe.b64'));
       const encoded=fs.readFileSync(path.join(dir,'native-probe.b64'),'utf8').trim();
       if(encoded.length>2000000||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))throw Error('Invalid helper encoding');
-      const buf=Buffer.from(encoded,'base64');
+      buf=Buffer.from(encoded,'base64');
+      stage='elf';logNative(stage,'Validating '+buf.length+' bytes');
       if(buf.length<52||buf.toString('hex',0,4)!=='7f454c46'||buf[4]!==1||buf[5]!==1||buf.readUInt16LE(18)!==40)throw Error('Expected ARM32 ELF');
-      tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ambilight-'));
-      executable=path.join(tmp,'probe');
-      fs.writeFileSync(executable,buf,{mode:448,flag:'wx'});
+      logNative(stage,'ARM32 ELF; flags 0x'+buf.readUInt32LE(36).toString(16));
+      stage='temp';logNative(stage,'Temporary directory: '+os.tmpdir());
+      j.tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ambilight-'));
+      j.executable=path.join(j.tmp,'probe');
+      stage='write';logNative(stage,'Writing helper');
+      fs.writeFileSync(j.executable,buf,{mode:448,flag:'wx'});
+      stage='permissions';fs.accessSync(j.executable,fs.constants.X_OK);
+      logNative(stage,'Executable mode: '+(fs.statSync(j.executable).mode&511).toString(8));
+    }catch(e){logNative(stage,e.stack||e.message);nativeResults.results.push({stage:stage,ok:false,error:e.message,code:e.code});finishNative(j,'failed');return;}
+    const stages=['hello','0','1','2'];
+    function next(){
+      if(job!==j)return;
+      if(j.cancelled){finishNative(j,'cancelled');return;}
+      if(!stages.length){finishNative(j,'completed');return;}
+      const stage=stages.shift(),start=Date.now();
+      logNative(stage,'Starting isolated helper');
+      try{
+        j.child=cp.execFile(j.executable,[stage],{timeout:4000,killSignal:'SIGKILL',maxBuffer:65536},function(err,stdout,stderr){
+          if(job!==j)return;
+          clearTimeout(j.timer);j.child=null;
+          nativeResults.results.push({stage:stage,ok:!err,elapsedMs:Date.now()-start,code:err?err.code:0,signal:err?err.signal:null,error:err?err.message:null,stdout:stdout,stderr:stderr});
+          logNative(stage,err?err.message:(stdout||'OK'));
+          if(j.cancelled){finishNative(j,'cancelled');return;}
+          if(stage==='hello'&&err){finishNative(j,'execution failed');return;}
+          next();
+        });
+        logNative(stage,'execFile returned; pid='+j.child.pid);
+        j.timer=setTimeout(function(){if(job===j)cancelNative('stage callback timeout');},5500);
+      }catch(e){logNative(stage,e.stack||e.message);nativeResults.results.push({stage:stage,ok:false,error:e.message});if(j.child)cancelNative('execution error');else finishNative(j,'execution failed');}
     }
-  } catch(e){results.push({stage:'prepare',error:e.message});finish('unavailable');return;}
-  const stages=['hello','0','1','2'];
-  function next(){
-    if(!stages.length){finish('completed');return;}
-    const stage=stages.shift();
-    try {
-      cp.execFile(executable,[stage],{timeout:4000,killSignal:'SIGKILL',maxBuffer:65536},function(err,stdout,stderr){
-        results.push({stage:stage,ok:!err,code:err?err.code:0,signal:err?err.signal:null,error:err?err.message:null,stdout:stdout,stderr:stderr});
-        if(stage==='hello'&&err){finish('execution failed');return;}
-        next();
-      });
-    } catch(e){results.push({stage:stage,error:e.message});finish('execution failed');}
-  }
-  next();
+    next();
+  },50);
 }
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.5.0',
+    version: '0.5.1',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
     kernel: os.release(),
     nodeAbi: process.versions.modules,
     nativeCaptureTested: false,
-    nativeBridge: nativeResults,
+    nativeBridge: nativeState(),
     libraries: [],
     elf: null,
     families: [],
@@ -407,7 +451,7 @@ function stopExport() {
   try {old.server.close();} catch(e) {}
 }
 function state() {
-  return {version:'0.5.0',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
+  return {version:'0.5.1',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
   if (lan) {json(res,200,{status:lan.status,url:lan.url||null,selfTest:lan.selfTest||null});return;}
@@ -420,13 +464,13 @@ function startExport(res) {
     stage='token';
     const token=require('crypto').randomBytes(16).toString('hex');
     stage='snapshot';
-    const snapshot=JSON.stringify(makeReport(),null,2);
+    
     const path='/report/'+token;
     stage='listen';
     const srv=http.createServer(function(req,reply){
       if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
-      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.0.json"'});
-      reply.end(snapshot);
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.1.json"'});
+      try{reply.end(JSON.stringify(makeReport(),null,2));}catch(e){reply.end(JSON.stringify({error:e.message}));}
     });
     const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
     lan=current;
@@ -465,14 +509,15 @@ const server=http.createServer(function(req,res){
     res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type'});res.end();return;
   }
   if(req.method==='GET' && path==='/health'){json(res,200,state());return;}
-  if(req.method==='POST' && (path==='/export'||path==='/native')){
+  if(req.method==='GET' && path==='/native/status'){json(res,200,nativeState());return;}
+  if(req.method==='POST' && (path==='/export'||path==='/native/start'||path==='/native/cancel')){
     // Only the local TizenBrew HTTP UI may activate LAN export.
     if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed: '+req.headers.origin});return;}
     if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
-    req.resume();if(path==='/native')runNative(res);else startExport(res);return;
+    req.resume();if(path==='/native/start')runNative(res);else if(path==='/native/cancel'){cancelNative('user cancelled');json(res,200,nativeState());}else startExport(res);return;
   }
   if(req.method!=='GET'||path!=='/'){json(res,404,{error:'Unknown endpoint'});return;}
   try{json(res,200,makeReport());}catch(e){json(res,500,{error:e.message});}
 });
 server.on('error',function(e){console.error('[Probe] '+e.message);});
-server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.0 listening '+PORT);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.1 listening '+PORT);});
