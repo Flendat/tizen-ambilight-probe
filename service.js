@@ -3,9 +3,9 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18768;
+const PORT = 18770;
 const os = require('os');
-const crypto = require('crypto');
+
 
 const LIBRARY_PATHS = [
   '/usr/lib/libvideoenhance.so',
@@ -123,7 +123,7 @@ function readElfSymbols(filePath) {
     check(strings.offset, strings.size);
     const step = is64 ? 16 : 8;
     for (let p = d.offset; p + step <= d.offset + d.size; p += step) {
-      const tag = is64 ? u64(p) : u32(p);
+      const tag = u32(p + (is64 && !little ? 4 : 0));
       if (tag === 0) break;
       if (tag !== 1 && tag !== 14) continue;
       const n = is64 ? u64(p + 8) : u32(p + 4);
@@ -204,7 +204,7 @@ function readElfSymbols(filePath) {
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.4.0',
+    version: '0.4.1',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
@@ -257,6 +257,8 @@ function makeReport() {
     return result;
   });
 
+  report.network = networkInfo();
+  report.toolchain = ['/usr/bin/gcc','/usr/bin/g++','/usr/bin/make','/usr/include/node/node.h','/usr/include/node/node_api.h'].map(function(path){return {path:path,exists:fs.existsSync(path)};});
   report.osRelease = null;
   try { report.osRelease = fs.readFileSync('/etc/os-release','utf8').slice(0,4096); } catch (e) {}
   report.tizenRelease = null;
@@ -334,87 +336,99 @@ function makeReport() {
   return report;
 }
 
-// Temporary, token-protected snapshot export. No native calls or file writes.
+// Read-only report export; activated by local UI, expires after five minutes.
 let lan = null;
+let lastError = null;
+function networkInfo() {
+  const result = {addresses:[],error:null};
+  try {
+    const interfaces = os.networkInterfaces();
+    Object.keys(interfaces).forEach(function(key) {
+      interfaces[key].forEach(function(a) {
+        if (!a.internal && (a.family === 'IPv4' || a.family === 4))
+          result.addresses.push({interface:key,address:a.address});
+      });
+    });
+  } catch(e) {result.error=e.message;}
+  return result;
+}
+function json(res,status,data) {
+  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Access-Control-Allow-Origin':'*','Cache-Control':'no-store'});
+  res.end(JSON.stringify(data,null,2));
+}
 function stopExport() {
   if (!lan) return;
-  clearTimeout(lan.timer);
-  try { lan.server.close(); } catch (e) {}
-  lan = null;
+  const old=lan; lan=null;
+  clearTimeout(old.timer);
+  try {old.server.close();} catch(e) {}
+}
+function state() {
+  return {version:'0.4.1',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
-  if (lan && lan.url) { res.end(JSON.stringify({url:lan.url, expiresSeconds:Math.max(0,Math.ceil((lan.expires-Date.now())/1000))})); return; }
-  if (lan) { res.end(JSON.stringify({error:'Export is starting; retry'})); return; }
-  const token = crypto.randomBytes(16).toString('hex');
-  const snapshot = JSON.stringify(makeReport(), null, 2);
-  const addresses = [];
-  const interfaces = os.networkInterfaces();
-  Object.keys(interfaces).forEach(function(key) {
-    interfaces[key].forEach(function(a) {
-      if (!a.internal && a.family === 'IPv4' && /^192[.]168[.]|^10[.]|^172[.](1[6-9]|2[0-9]|3[01])[.]/.test(a.address)) addresses.push(a.address);
+  if (lan) {json(res,200,{status:lan.status,url:lan.url||null,selfTest:lan.selfTest||null});return;}
+  let stage='network';
+  try {
+    const net=networkInfo();
+    const candidates=net.addresses.filter(function(a){return /^(192[.]168[.]|10[.]|172[.](1[6-9]|2[0-9]|3[01])[.])/.test(a.address);});
+    if (!candidates.length) throw Error(net.error||'No private IPv4 address');
+    const ip=candidates[0].address;
+    stage='token';
+    const token=require('crypto').randomBytes(16).toString('hex');
+    stage='snapshot';
+    const snapshot=JSON.stringify(makeReport(),null,2);
+    const path='/report/'+token;
+    stage='listen';
+    const srv=http.createServer(function(req,reply){
+      if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.4.1.json"'});
+      reply.end(snapshot);
     });
-  });
-  const ip = addresses.indexOf('192.168.1.134') !== -1 ? '192.168.1.134' : addresses[0];
-  if (!ip) { res.end(JSON.stringify({error:'No private IPv4 address found'})); return; }
-  const exportServer = http.createServer(function(req, reply) {
-    if (req.method !== 'GET' || req.url !== '/report/' + token) {
-      reply.writeHead(404); reply.end(); return;
-    }
-    reply.writeHead(200, {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.4.0.json"'});
-    reply.end(snapshot);
-  });
-  exportServer.on('error', function(err) {
-    if (lan && lan.server === exportServer) stopExport();
-    if (!res.writableEnded && !res.finished) res.end(JSON.stringify({error:err.message}));
-  });
-  lan = {server:exportServer, timer:null};
-  exportServer.listen(18769, ip, function() {
-    if (!lan || lan.server !== exportServer) return;
-    lan.url = 'http://' + ip + ':18769/report/' + token;
-    lan.expires = Date.now() + 300000;
-    lan.timer = setTimeout(stopExport, 300000);
-    res.end(JSON.stringify({url:lan.url, expiresSeconds:300}));
-  });
+    const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
+    lan=current;
+    srv.on('error',function(e){
+      lastError='listen: '+(e.code||'')+' '+e.message;
+      if(lan===current)stopExport();
+      if(!res.finished)json(res,500,{error:lastError});
+    });
+    srv.listen(18769,ip,function(){
+      if(lan!==current)return;
+      current.status='listening';
+      current.url='http://'+ip+':18769'+path;
+      current.expires=Date.now()+300000;
+      current.timer=setTimeout(stopExport,300000);
+      lastError=null;
+      const test=http.get(current.url,function(reply){
+        reply.resume();
+        current.selfTest='HTTP '+reply.statusCode;
+        if(!res.finished)json(res,200,{status:current.status,url:current.url,selfTest:current.selfTest});
+      });
+      test.on('error',function(e){
+        current.selfTest=e.message;
+        if(!res.finished)json(res,200,{status:current.status,url:current.url,selfTest:current.selfTest});
+      });
+      test.setTimeout(3000,function(){test.destroy(new Error('self-test timeout'));});
+    });
+  } catch(e) {
+    lastError=stage+': '+e.message;
+    stopExport();
+    if(!res.finished)json(res,500,{error:lastError});
+  }
 }
-// Read-only HTTP diagnostic endpoint.
-const server = http.createServer(function(req, res) {
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, OPTIONS'
-    });
-    res.end();
-    return;
+const server=http.createServer(function(req,res){
+  const path=req.url.split('?')[0];
+  if(req.method==='OPTIONS'){
+    res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type'});res.end();return;
   }
-
-  if (req.method === 'POST' && req.url === '/export' && req.headers['content-type'] === 'text/plain' && (!req.headers.origin || req.headers.origin === 'null')) {
-    res.writeHead(200, {'Content-Type':'application/json','Access-Control-Allow-Origin':'null','Cache-Control':'no-store'});
-    try { startExport(res); } catch (err) { res.end(JSON.stringify({error:err.message})); }
-    return;
+  if(req.method==='GET' && path==='/health'){json(res,200,state());return;}
+  if(req.method==='POST' && path==='/export'){
+    // Local file UI only. Accept charset suffix generated by older browsers.
+    if(req.headers.origin && req.headers.origin!=='null'){json(res,403,{error:'Origin not allowed: '+req.headers.origin});return;}
+    if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
+    req.resume();startExport(res);return;
   }
-  if (req.method !== 'GET') {
-    res.writeHead(405);
-    res.end('Method not allowed');
-    return;
-  }
-
-  const report = makeReport();
-
-  res.writeHead(200, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Cache-Control': 'no-store'
-  });
-
-  res.end(JSON.stringify(report, null, 2));
+  if(req.method!=='GET'||path!=='/'){json(res,404,{error:'Unknown endpoint'});return;}
+  try{json(res,200,makeReport());}catch(e){json(res,500,{error:e.message});}
 });
-
-server.on('error', function(err) {
-  console.error('[Ambilight Probe] Server error:', err);
-});
-
-server.listen(PORT, '127.0.0.1', function() {
-  console.log(
-    '[Ambilight Probe] v0.4 running on port ' + PORT
-  );
-});
+server.on('error',function(e){console.error('[Probe] '+e.message);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.4.1 listening '+PORT);});
