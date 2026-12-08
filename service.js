@@ -259,6 +259,14 @@ function makeReport() {
 
   report.osRelease = null;
   try { report.osRelease = fs.readFileSync('/etc/os-release','utf8').slice(0,4096); } catch (e) {}
+  report.tizenRelease = null;
+  try { report.tizenRelease = fs.readFileSync('/etc/tizen-release','utf8').slice(0,4096); } catch (e) {}
+  report.cpuInfo = [];
+  try {
+    report.cpuInfo = fs.readFileSync('/proc/cpuinfo','utf8').split(/\r?\n/).filter(function(line) {
+      return /^(Hardware|model name|Processor|CPU architecture|CPU implementer|CPU part)\s*:/i.test(line);
+    }).filter(function(line,index,arr){return arr.indexOf(line)===index;});
+  } catch (e) {}
   let library = null;
 
   for (const path of LIBRARY_PATHS) {
@@ -331,11 +339,12 @@ let lan = null;
 function stopExport() {
   if (!lan) return;
   clearTimeout(lan.timer);
-  lan.server.close();
+  try { lan.server.close(); } catch (e) {}
   lan = null;
 }
 function startExport(res) {
-  stopExport();
+  if (lan && lan.url) { res.end(JSON.stringify({url:lan.url, expiresSeconds:Math.max(0,Math.ceil((lan.expires-Date.now())/1000))})); return; }
+  if (lan) { res.end(JSON.stringify({error:'Export is starting; retry'})); return; }
   const token = crypto.randomBytes(16).toString('hex');
   const snapshot = JSON.stringify(makeReport(), null, 2);
   const addresses = [];
@@ -361,8 +370,10 @@ function startExport(res) {
   lan = {server:exportServer, timer:null};
   exportServer.listen(18769, ip, function() {
     if (!lan || lan.server !== exportServer) return;
+    lan.url = 'http://' + ip + ':18769/report/' + token;
+    lan.expires = Date.now() + 300000;
     lan.timer = setTimeout(stopExport, 300000);
-    res.end(JSON.stringify({url:'http://' + ip + ':18769/report/' + token, expiresSeconds:300}));
+    res.end(JSON.stringify({url:lan.url, expiresSeconds:300}));
   });
 }
 // Read-only HTTP diagnostic endpoint.
@@ -378,7 +389,7 @@ const server = http.createServer(function(req, res) {
 
   if (req.method === 'POST' && req.url === '/export' && req.headers['content-type'] === 'text/plain' && (!req.headers.origin || req.headers.origin === 'null')) {
     res.writeHead(200, {'Content-Type':'application/json','Access-Control-Allow-Origin':'null','Cache-Control':'no-store'});
-    startExport(res);
+    try { startExport(res); } catch (err) { res.end(JSON.stringify({error:err.message})); }
     return;
   }
   if (req.method !== 'GET') {
