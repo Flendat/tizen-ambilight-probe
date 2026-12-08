@@ -1,0 +1,24 @@
+name: ARM native probe
+on:
+  push:
+    branches: [probe-v0.5.0]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-linux-gnueabi
+      - run: |
+          mkdir -p dist
+          arm-linux-gnueabi-gcc -march=armv7-a -mfloat-abi=soft -Wall -Wextra -Werror -O2 native/probe.c -ldl -o dist/native-probe
+          arm-linux-gnueabi-readelf -h -l -V dist/native-probe
+          base64 -w0 dist/native-probe > dist/native-probe.b64
+          sha256sum dist/native-probe
+          node --check service.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm32-probe
+          path: dist/

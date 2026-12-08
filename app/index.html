@@ -1,28 +1,110 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.3.0</title>
-<style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:70vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}</style></head>
-<body><h1>Ambilight Hardware Probe 0.3.0</h1>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.2</title>
+<style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:32vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}button:disabled{opacity:.5}#live{height:20vh;overflow:auto;background:#182b3d;padding:12px;white-space:pre-wrap;font:18px monospace}#progress{width:100%;height:14px}#result:focus{outline:3px solid #68dfff}</style></head>
+<body><h1>Ambilight Hardware Probe 0.5.2</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
-<pre id="result" tabindex="0">Connecting to service...</pre>
+<button id="native">Native test</button><button id="cancel">Cancel test</button><button id="export">Export LAN (5 min)</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><section><div id="nativeStatus">Native: waiting for service</div><progress id="progress" max="4" value="0"></progress><div id="live"></div></section><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
-var report=null, full=false, out=document.getElementById('result');
+var attempts=0, report=null, full=false, out=document.getElementById('result');
 function render(){
  if(!report)return;
  var lines=['Service: '+report.service+' | Version: '+report.version+' | Node: '+report.node+' | '+report.architecture];
- if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
+ lines.push('Kernel: '+report.kernel+' | Node ABI: '+report.nodeAbi); if(report.network)lines.push('Network: '+(report.network.addresses||[]).map(function(a){return a.interface+' '+a.address;}).join(', ')+(report.network.error||'')); if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
  (report.families||[]).forEach(function(f){lines.push(f.family+': '+f.completeSymbols);});
  (report.captureLibraries||[]).forEach(function(l){
  lines.push(l.path+' : '+(l.exists?'found':'missing'));
  if(l.error)lines.push('  Error: '+l.error);
- if(l.exists&&!l.error){lines.push('  Symbols: '+l.symbolCount+' | VideoMain: '+l.hasVideoMain);lines.push('  '+(l.captureSymbols||[]).join(', '));}
+ if(l.exists&&!l.error){lines.push('  Symbols: '+l.symbolCount+' | VideoMain: '+l.hasVideoMain);lines.push('  ELF: '+l.elfClass+' | Machine: '+l.machine+' | SONAME: '+l.soname); (l.dependencies||[]).forEach(function(d){lines.push('  Dependency: '+d.name+' | '+(d.standardPaths.length?'found':'not in standard paths'));});}
  });
- if(report.error)lines.push('Error: '+report.error);
+ if(report.nativeBridge){lines.unshift('Native bridge: '+report.nativeBridge.status);(report.nativeBridge.results||[]).forEach(function(r){lines.unshift('Native '+r.stage+': '+(r.ok?'OK':'FAILED')+' '+(r.stdout||'')+' '+(r.stderr||'')+' '+(r.error||''));});} if(report.error)lines.push('Error: '+report.error);
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18767/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18767';};x.send();}
-document.getElementById('refresh').onclick=load;
+function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18774/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18774 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function health(){
+ var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
+ x.open('GET','http://127.0.0.1:18774/health?t='+Date.now(),true);
+ x.timeout=5000;
+ x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
+ x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
+}
+function exportReport(){
+ var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
+ status.textContent='Starting temporary LAN export...';
+ x.open('POST','http://127.0.0.1:18774/export',true);
+ x.setRequestHeader('Content-Type','text/plain');
+ x.timeout=15000;
+ x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
+ x.onerror=function(){status.textContent='Export request failed (network/CORS). Checking health...';health();};x.ontimeout=function(){status.textContent='Export request timed out. Checking health...';health();};
+ x.send('export');
+}
+var polling=false, wasBusy=false;
+function requestNative(method,path,cb){
+ var x=new XMLHttpRequest();
+ x.open(method,'http://127.0.0.1:18774/native/'+path,true);
+ x.timeout=5000;
+ if(method==='POST')x.setRequestHeader('Content-Type','text/plain');
+ x.onload=function(){try{cb(null,JSON.parse(x.responseText));}catch(e){cb(e);}};
+ x.onerror=x.ontimeout=function(){cb(new Error('Service request failed: '+path));};
+ x.send(method==='POST'?'test':null);
+}
+function showNative(s){
+ var busy=!!s.busy, results=s.results||[], logs=s.log||[];
+ document.getElementById('nativeStatus').textContent='Native: '+s.status+' | Stage: '+s.stage+' | '+((s.elapsedMs||0)/1000).toFixed(1)+' s';
+ document.getElementById('progress').value=results.filter(function(r){return ['hello','0','1','2'].indexOf(r.stage)!==-1;}).length;
+ var live=document.getElementById('live');
+ var message=logs.map(function(l){return '['+(l.ms/1000).toFixed(3)+'] '+l.stage+': '+l.message;}).join('\n');
+ if(live.textContent!==message){live.textContent=message;live.scrollTop=live.scrollHeight;}
+ document.getElementById('native').disabled=busy;
+ document.getElementById('cancel').disabled=!busy||s.status==='blocked';
+ if(document.activeElement&&document.activeElement.disabled)document.getElementById(busy&&s.status!=='blocked'?'cancel':'refresh').focus();
+ if(wasBusy&&!busy)load();
+ wasBusy=busy;
+}
+function pollNative(){
+ if(polling)return;
+ polling=true;
+ requestNative('GET','status',function(err,s){
+  polling=false;
+  if(err)document.getElementById('nativeStatus').textContent='Native status unavailable: '+err.message;
+  else showNative(s);
+  setTimeout(pollNative,500);
+ });
+}
+function nativeTest(){
+ var b=document.getElementById('native');
+ if(b.disabled)return;
+ b.disabled=true;
+ requestNative('POST','start',function(err,s){
+  if(err){document.getElementById('nativeStatus').textContent=err.message;b.disabled=false;}
+  else showNative(s);
+ });
+}
+document.getElementById('native').onclick=nativeTest;
+document.getElementById('cancel').onclick=function(){requestNative('POST','cancel',function(err,s){if(err)document.getElementById('nativeStatus').textContent=err.message;else showNative(s);});};
+document.getElementById('export').onclick=exportReport;
+document.getElementById('refresh').onclick=function(){attempts=0;load();};
 document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
-document.addEventListener('keydown',function(e){if(e.keyCode===40||e.keyCode===38){out.scrollTop+=e.keyCode===40?100:-100;e.preventDefault();}else if(e.keyCode===37||e.keyCode===39){full=!full;render();e.preventDefault();}else if(e.keyCode===13){load();e.preventDefault();}});
-load();
-</script><p>Remote: Up/Down scroll | Left/Right summary/full | OK refresh</p></body></html>
+var menu=['refresh','toggle','native','cancel','export'];
+function enabledButtons(){return menu.map(function(id){return document.getElementById(id);}).filter(function(b){return !b.disabled;});}
+document.addEventListener('keydown',function(e){
+ var key=e.keyCode, buttons=enabledButtons(), active=document.activeElement, i=buttons.indexOf(active);
+ if(key===37||key===39){
+  if(i>=0){buttons[(i+(key===39?1:buttons.length-1))%buttons.length].focus();}
+  else buttons[0].focus();
+  e.preventDefault();
+ }else if(key===40){
+  if(i>=0)out.focus();else if(active===out)out.scrollTop+=100;else buttons[0].focus();
+  e.preventDefault();
+ }else if(key===38){
+  if(active===out&&out.scrollTop>0)out.scrollTop=Math.max(0,out.scrollTop-100);else buttons[0].focus();
+  e.preventDefault();
+ }else if(key===13&&i>=0){
+  e.preventDefault();
+  if(!e.repeat)active.click();
+ }else if(key===13&&active===out){e.preventDefault();}
+});
+document.getElementById('cancel').disabled=true;
+document.getElementById('refresh').focus();
+load();pollNative();
+</script><p>Remote: Left/Right select | OK activate | Down report | Up scroll / return to menu</p></body></html>
