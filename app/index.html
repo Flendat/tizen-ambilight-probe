@@ -1,7 +1,7 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.4.1</title>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.4.2</title>
 <style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:58vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}</style></head>
-<body><h1>Ambilight Hardware Probe 0.4.1</h1>
+<body><h1>Ambilight Hardware Probe 0.4.2</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
 <button id="export">Export LAN (5 min)</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
@@ -20,10 +20,10 @@ function render(){
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18770/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18770 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18771/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18771 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
 function health(){
  var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
- x.open('GET','http://127.0.0.1:18770/health?t='+Date.now(),true);
+ x.open('GET','http://127.0.0.1:18771/health?t='+Date.now(),true);
  x.timeout=5000;
  x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
  x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
@@ -31,7 +31,7 @@ function health(){
 function exportReport(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
- x.open('POST','http://127.0.0.1:18770/export',true);
+ x.open('POST','http://127.0.0.1:18771/export',true);
  x.setRequestHeader('Content-Type','text/plain');
  x.timeout=15000;
  x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
