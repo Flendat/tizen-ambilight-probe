@@ -3,7 +3,9 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18767;
+const PORT = 18768;
+const os = require('os');
+const crypto = require('crypto');
 
 const LIBRARY_PATHS = [
   '/usr/lib/libvideoenhance.so',
@@ -111,6 +113,29 @@ function readElfSymbols(filePath) {
     };
   }
 
+  const dependencies = [];
+  let soname = null;
+  for (let i = 0; i < sectionCount; i++) {
+    const d = getSection(i);
+    if (d.type !== 6) continue;
+    const strings = getSection(d.link);
+    check(d.offset, d.size);
+    check(strings.offset, strings.size);
+    const step = is64 ? 16 : 8;
+    for (let p = d.offset; p + step <= d.offset + d.size; p += step) {
+      const tag = is64 ? u64(p) : u32(p);
+      if (tag === 0) break;
+      if (tag !== 1 && tag !== 14) continue;
+      const n = is64 ? u64(p + 8) : u32(p + 4);
+      if (n >= strings.size) continue;
+      const start = strings.offset + n;
+      const end = buf.indexOf(0, start);
+      if (end < 0 || end >= strings.offset + strings.size) continue;
+      const name = buf.toString('utf8', start, end);
+      if (tag === 1) dependencies.push(name);
+      else soname = name;
+    }
+  }
   const symbols = new Set();
   let foundDynsym = false;
 
@@ -166,6 +191,9 @@ function readElfSymbols(filePath) {
   }
 
   return {
+    machine: u16(18),
+    dependencies: dependencies,
+    soname: soname,
     elfClass: is64 ? 'ELF64' : 'ELF32',
     endian: little ? 'little' : 'big',
     fileSize: buf.length,
@@ -176,9 +204,13 @@ function readElfSymbols(filePath) {
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.3.0',
+    version: '0.4.0',
     node: process.version,
     architecture: process.arch,
+    platform: process.platform,
+    kernel: os.release(),
+    nodeAbi: process.versions.modules,
+    nativeCaptureTested: false,
     libraries: [],
     elf: null,
     families: [],
@@ -192,7 +224,11 @@ function makeReport() {
     '/usr/lib/libvideo-capture-impl-sec.so',
     '/usr/lib/libvideo-capture-impl-sec.so.0.1.0',
     '/lib/libvideo-capture.so',
-    '/lib/libvideo-capture-impl-sec.so'
+    '/lib/libvideo-capture-impl-sec.so',
+    '/usr/lib/libdisplay-capture-api.so.0.0',
+    '/usr/lib/libdisplay-capture-api.so',
+    '/lib/libdisplay-capture-api.so.0.0',
+    '/usr/lib/libvideo-capture.so.0'
   ];
   report.captureLibraries = capturePaths.map(function(path) {
     const result = { path: path, exists: fs.existsSync(path) };
@@ -200,6 +236,13 @@ function makeReport() {
     try {
       result.realPath = fs.realpathSync(path);
       const elf = readElfSymbols(path);
+      result.machine = elf.machine;
+      result.soname = elf.soname;
+      result.dependencies = elf.dependencies.map(function(name) {
+        return {name: name, standardPaths: ['/usr/lib/', '/lib/', '/usr/lib64/', '/lib64/'].filter(function(dir) {
+          return fs.existsSync(dir + name);
+        }).map(function(dir) {return dir + name;})};
+      });
       result.elfClass = elf.elfClass;
       result.size = elf.fileSize;
       result.symbolCount = elf.exportedSymbols.length;
@@ -214,6 +257,8 @@ function makeReport() {
     return result;
   });
 
+  report.osRelease = null;
+  try { report.osRelease = fs.readFileSync('/etc/os-release','utf8').slice(0,4096); } catch (e) {}
   let library = null;
 
   for (const path of LIBRARY_PATHS) {
@@ -281,6 +326,45 @@ function makeReport() {
   return report;
 }
 
+// Temporary, token-protected snapshot export. No native calls or file writes.
+let lan = null;
+function stopExport() {
+  if (!lan) return;
+  clearTimeout(lan.timer);
+  lan.server.close();
+  lan = null;
+}
+function startExport(res) {
+  stopExport();
+  const token = crypto.randomBytes(16).toString('hex');
+  const snapshot = JSON.stringify(makeReport(), null, 2);
+  const addresses = [];
+  const interfaces = os.networkInterfaces();
+  Object.keys(interfaces).forEach(function(key) {
+    interfaces[key].forEach(function(a) {
+      if (!a.internal && a.family === 'IPv4' && /^192[.]168[.]|^10[.]|^172[.](1[6-9]|2[0-9]|3[01])[.]/.test(a.address)) addresses.push(a.address);
+    });
+  });
+  const ip = addresses.indexOf('192.168.1.134') !== -1 ? '192.168.1.134' : addresses[0];
+  if (!ip) { res.end(JSON.stringify({error:'No private IPv4 address found'})); return; }
+  const exportServer = http.createServer(function(req, reply) {
+    if (req.method !== 'GET' || req.url !== '/report/' + token) {
+      reply.writeHead(404); reply.end(); return;
+    }
+    reply.writeHead(200, {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.4.0.json"'});
+    reply.end(snapshot);
+  });
+  exportServer.on('error', function(err) {
+    if (lan && lan.server === exportServer) stopExport();
+    if (!res.writableEnded && !res.finished) res.end(JSON.stringify({error:err.message}));
+  });
+  lan = {server:exportServer, timer:null};
+  exportServer.listen(18769, ip, function() {
+    if (!lan || lan.server !== exportServer) return;
+    lan.timer = setTimeout(stopExport, 300000);
+    res.end(JSON.stringify({url:'http://' + ip + ':18769/report/' + token, expiresSeconds:300}));
+  });
+}
 // Read-only HTTP diagnostic endpoint.
 const server = http.createServer(function(req, res) {
   if (req.method === 'OPTIONS') {
@@ -292,6 +376,11 @@ const server = http.createServer(function(req, res) {
     return;
   }
 
+  if (req.method === 'POST' && req.url === '/export' && req.headers['content-type'] === 'text/plain' && (!req.headers.origin || req.headers.origin === 'null')) {
+    res.writeHead(200, {'Content-Type':'application/json','Access-Control-Allow-Origin':'null','Cache-Control':'no-store'});
+    startExport(res);
+    return;
+  }
   if (req.method !== 'GET') {
     res.writeHead(405);
     res.end('Method not allowed');
@@ -315,6 +404,6 @@ server.on('error', function(err) {
 
 server.listen(PORT, '127.0.0.1', function() {
   console.log(
-    '[Ambilight Probe] v0.3 running on port ' + PORT
+    '[Ambilight Probe] v0.4 running on port ' + PORT
   );
 });
