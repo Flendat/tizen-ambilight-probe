@@ -238,7 +238,7 @@ function startRuntime(res){
 
 const BUILD_ID='058-feasibility-1';
 const startedAt=Date.now();
-let uiApis=null, feasibility=null, backgroundTest=null;
+let uiApis=null, feasibility=null, backgroundTest=null, backgroundObservation=null;
 const heartbeat={ticks:0,lastAt:Date.now(),maxGapMs:0};
 setInterval(function(){const now=Date.now();heartbeat.maxGapMs=Math.max(heartbeat.maxGapMs,now-heartbeat.lastAt);heartbeat.lastAt=now;heartbeat.ticks++;},1000);
 function serviceInfo(){
@@ -281,6 +281,21 @@ function backgroundState(){
  if(!backgroundTest)return null;
  return {baseline:backgroundTest,current:serviceInfo(),elapsedMs:Date.now()-backgroundTest.at,ticks:heartbeat.ticks-backgroundTest.ticks,maxGapMs:heartbeat.maxGapMs};
 }
+function acceptObservation(req,res){
+ let body='',large=false;
+ req.setEncoding('utf8');
+ req.on('data',function(c){if(!large){if(body.length+c.length>2048)large=true;else body+=c;}});
+ req.on('error',function(){if(!res.finished)json(res,400,{error:'Request failed'});});
+ req.on('end',function(){
+  if(large){json(res,413,{error:'Too large'});return;}
+  try{
+   const b=JSON.parse(body),now=serviceInfo();
+   if(!b||!b.service||!Number.isFinite(b.at)||!Number.isFinite(b.ticks)||!Number.isFinite(b.service.startedAt))throw Error('Invalid baseline');
+   backgroundObservation={baseline:{at:b.at,ticks:b.ticks,service:{pid:typeof b.service.pid==='number'?b.service.pid:null,startedAt:b.service.startedAt}},current:now,elapsedMs:Date.now()-b.at,sameService:b.service.pid===now.pid&&b.service.startedAt===now.startedAt};
+   json(res,200,{ok:true});
+  }catch(e){json(res,400,{error:e.message});}
+ });
+}
 function compactReport(){
  const r=makeReport(),seen={};
  r.captureLibraries=(r.captureLibraries||[]).filter(function(l){if(!l.exists)return false;const key=l.realPath||l.path;if(seen[key])return false;seen[key]=true;return true;}).map(function(l){
@@ -306,6 +321,7 @@ function makeReport() {
     uiApis: uiApis,
     feasibility: feasibility,
     backgroundTest: backgroundState(),
+    backgroundObservation: backgroundObservation,
     heartbeat: heartbeat,
     libraries: [],
     elf: null,
@@ -516,10 +532,11 @@ const server=http.createServer(function(req,res){
   if(req.method==='OPTIONS'){
     res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type'});res.end();return;
   }
-  if(req.method==='POST' && (path==='/feasibility'||path==='/background-start')){
+  if(req.method==='POST' && (path==='/feasibility'||path==='/background-start'||path==='/background-observation')){
     if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
     if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
     if(path==='/feasibility'){acceptFeasibility(req,res);return;}
+    if(path==='/background-observation'){acceptObservation(req,res);return;}
     req.resume();heartbeat.maxGapMs=0;backgroundTest={at:Date.now(),ticks:heartbeat.ticks,service:serviceInfo()};json(res,200,backgroundState());return;
   }
   if(req.method==='POST' && path==='/ui-apis'){
