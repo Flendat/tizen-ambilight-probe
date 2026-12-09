@@ -46,8 +46,8 @@ function reportColor(result){
 function runColor(){
  if(colorBusy)return;colorBusy=true;document.getElementById('videoTest').disabled=true;
  var canvas=document.getElementById('preview');canvas.style.display='inline-block';
- var ctx=canvas.getContext('2d'),source=document.createElement('canvas'),src=source.getContext('2d');
- source.width=160;source.height=90;
+ var ctx=canvas.getContext('2d'),source=document.createElement('canvas');
+ source.width=160;source.height=90;var src=source.getContext('2d');
  var expected=[[255,0,0],[0,255,0],[0,0,255],[255,255,255]],zones=[],maxError=0,frames=0,total=0,start=Date.now(),video=null,stream=null,done=false,raf=0,timer=0,videoStatus='not available';
  function paint(){
   expected.forEach(function(c,i){src.fillStyle='rgb('+c.join(',')+')';src.fillRect(i*40,0,40,90);});
@@ -148,6 +148,10 @@ function health(){
  x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
 }
 function exportReport(){
+ var baseline=null;try{baseline=JSON.parse(localStorage.getItem('ambilight-058-background')||'null');}catch(e){}
+ if(baseline){postJson('background-observation',baseline,function(err){if(err){document.getElementById('exportStatus').textContent='Baseline submission failed: '+err.message;return;}exportNow();});}else exportNow();
+}
+function exportNow(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
  x.open('POST','http://127.0.0.1:18780/export',true);
