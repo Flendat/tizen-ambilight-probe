@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18778;
+const PORT = 18779;
 const os = require('os');
 
 
@@ -208,7 +208,7 @@ function runtimeCheck(name,fn){
 }
 function startRuntime(res){
  if(runtime.status==='running'){json(res,409,runtime);return;}
- runtime={status:'running',checks:[],stage:'environment'};
+ runtime={status:'running',checks:[],stage:'environment',startedAt:Date.now()};
  json(res,202,runtime);
  setTimeout(function(){
   ['child_process','path','os','vm'].forEach(function(name){runtimeCheck(name,function(){return typeof require(name);});});
@@ -232,54 +232,36 @@ function startRuntime(res){
     function cleanup(){fs.unlink(file,function(){fs.rmdir(dir,function(e){runtime.checks.push({name:'cleanup',ok:!e,error:e?e.message:null});finish();});});}
    });
   }catch(e){runtime.checks.push({name:'temporary file',ok:false,error:e.message});finish();}
-  function finish(){runtime.stage='idle';runtime.status='completed';}
+  function finish(){runtime.stage='idle';runtime.status='completed';runtime.endedAt=Date.now();}
  },500);
 }
 
-const BUILD_ID='056-process-1';
-let execution={status:'idle',stage:'idle',results:[],log:[]}, activeProcess=null;
-function startProcess(res,kind){
- if(activeProcess){json(res,409,execution);return;}
- const choices={true:'/bin/true',echo:'/bin/echo'};
- if(!Object.prototype.hasOwnProperty.call(choices,kind)){json(res,400,{error:'Unknown test'});return;}
- const file=choices[kind], args=kind==='echo'?['ambilight-probe']:[];
- const job={started:Date.now(),child:null};activeProcess=job;
- execution.status='running';execution.stage=kind;
- function log(message){execution.log.push({stage:kind,ms:Date.now()-job.started,message:message});if(execution.log.length>60)execution.log.shift();}
- function finish(err,stdout,stderr){
-  if(activeProcess!==job)return;
-  clearTimeout(job.timer);activeProcess=null;
-  const output=String(stdout||'').slice(0,4096);
-  const ok=!err&&(kind!=='echo'||output.trim()==='ambilight-probe');
-  execution.results.push({stage:kind,ok:ok,code:err?err.code:0,signal:err?err.signal:null,error:err?String(err.message||err):ok?null:'Unexpected stdout',stdout:output,stderr:String(stderr||'').slice(0,4096),elapsedMs:Date.now()-job.started});
-  if(execution.results.length>20)execution.results.shift();
-  execution.status=ok?'completed':'failed';log(execution.status);
- }
- log('Accepted '+file);json(res,202,execution);
- setTimeout(function(){
-  try{
-   log('Checking file and execution permission');
-   fs.access(file,fs.constants.X_OK,function(e){
-    if(e){finish(e);return;}
-    try{
-     log('Calling execFile');
-     job.child=require('child_process').execFile(file,args,{timeout:4000,killSignal:'SIGKILL',maxBuffer:8192},finish);
-     log('execFile returned; pid='+job.child.pid);
-     job.timer=setTimeout(function(){
-      if(activeProcess!==job)return;
-      execution.status='blocked';log('No callback; restart service before retry');
-      try{job.child.kill('SIGKILL');}catch(e){log(String(e.message));}
-     },6500);
-    }catch(e){finish(e);}
-   });
-  }catch(e){finish(e);}
- },1200);
+const BUILD_ID='057-stability-1';
+const startedAt=Date.now();
+let uiApis=null;
+function serviceInfo(){
+ return {buildId:BUILD_ID,pid:typeof process.pid==='number'?process.pid:null,startedAt:startedAt,uptimeSeconds:Math.floor((Date.now()-startedAt)/1000)};
 }
-
+const apiKeys=['tizen','application','systeminfo','tvinputdevice','webapis','productinfo','avplay'];
+function acceptApis(req,res){
+ let body='',tooLarge=false;
+ req.setEncoding('utf8');
+ req.on('data',function(chunk){if(tooLarge)return;if(body.length+chunk.length>2048){tooLarge=true;return;}body+=chunk;});
+ req.on('error',function(){if(!res.finished)json(res,400,{error:'Request failed'});});
+ req.on('end',function(){
+  if(tooLarge){json(res,413,{error:'Too large'});return;}
+  try{
+   const value=JSON.parse(body), result={};
+   if(!value||typeof value!=='object')throw Error('Invalid API report');
+   apiKeys.forEach(function(k){if(typeof value[k]!=='boolean')throw Error('Expected boolean '+k);result[k]=value[k];});
+   uiApis=result;json(res,200,{ok:true});
+  }catch(e){json(res,400,{error:e.message});}
+ });
+}
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.5.6',
+    version: '0.5.7',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
@@ -288,7 +270,8 @@ function makeReport() {
     nativeCaptureTested: false,
     runtime: runtime,
     buildId: BUILD_ID,
-    execution: execution,
+    serviceInfo: serviceInfo(),
+    uiApis: uiApis,
     libraries: [],
     elf: null,
     families: [],
@@ -441,10 +424,10 @@ function stopExport() {
   try {old.server.close();} catch(e) {}
 }
 function state() {
-  return {version:'0.5.6',service:'running',network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
+  return {version:'0.5.7',service:'running',serviceInfo:serviceInfo(),runtimeStatus:runtime.status,network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
-  if (lan) {json(res,200,{status:lan.status,url:lan.url||null,selfTest:lan.selfTest||null});return;}
+  if (lan) stopExport();
   let stage='network';
   try {
     const net=networkInfo();
@@ -459,7 +442,7 @@ function startExport(res) {
     stage='listen';
     const srv=http.createServer(function(req,reply){
       if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
-      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.6.json"'});
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.7.json"'});
       reply.end(snapshot);
     });
     const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
@@ -498,15 +481,15 @@ const server=http.createServer(function(req,res){
   if(req.method==='OPTIONS'){
     res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type'});res.end();return;
   }
-  if(req.method==='GET' && path==='/process'){json(res,200,execution);return;}
-  if(req.method==='POST' && (path==='/process/true'||path==='/process/echo')){
+  if(req.method==='POST' && path==='/ui-apis'){
     if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
     if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
-    req.resume();startProcess(res,path.slice(9));return;
+    acceptApis(req,res);return;
   }
   if(req.method==='GET' && path==='/runtime'){json(res,200,runtime);return;}
   if(req.method==='POST' && path==='/runtime'){
     if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
+    if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
     req.resume();startRuntime(res);return;
   }
   if(req.method==='GET' && path==='/health'){json(res,200,state());return;}
@@ -520,4 +503,4 @@ const server=http.createServer(function(req,res){
   try{json(res,200,makeReport());}catch(e){json(res,500,{error:e.message});}
 });
 server.on('error',function(e){console.error('[Probe] '+e.message);});
-server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.6 listening '+PORT);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.7 listening '+PORT);});
