@@ -1,15 +1,49 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.6</title>
-<style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:58vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}#result:focus{outline:3px solid #68dfff}</style></head>
-<body><h1>Ambilight Hardware Probe 0.5.6</h1>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.7</title>
+<style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:52vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}#result:focus{outline:3px solid #68dfff}</style></head>
+<body><h1>Ambilight Hardware Probe 0.5.7</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
-<button id="runtime">Runtime test</button><button id="trueTest">True test</button><button id="echoTest">Echo test</button><button id="export">Export LAN (5 min)</button><button id="close">Close module</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><pre id="result" tabindex="0">Connecting to service...</pre>
+<button id="runtime">Run all safe tests</button><button id="export">Export LAN (5 min)</button><button id="close">Close module</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><p id="healthStatus" style="font-size:18px">Checking service...</p><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
 var attempts=0, report=null, full=false, out=document.getElementById('result');
+var saved=false,lastGood=0,lastIdentity=null,healthBusy=false;
+var cacheKey='ambilight-probe-057-report';
+function remember(){
+ if(!report)return;
+ try{localStorage.setItem(cacheKey,JSON.stringify({time:Date.now(),report:report}));}catch(e){}
+}
+try{var cached=JSON.parse(localStorage.getItem(cacheKey)||'null');if(cached&&cached.report){report=cached.report;saved=true;lastGood=cached.time;}}catch(e){}
+function apiAvailability(){
+ function has(fn){try{return !!fn();}catch(e){return false;}}
+ return {tizen:has(function(){return window.tizen;}),application:has(function(){return window.tizen.application;}),systeminfo:has(function(){return window.tizen.systeminfo;}),tvinputdevice:has(function(){return window.tizen.tvinputdevice;}),webapis:has(function(){return window.webapis;}),productinfo:has(function(){return window.webapis.productinfo;}),avplay:has(function(){return window.webapis.avplay;})};
+}
+function submitApis(done){
+ var x=new XMLHttpRequest();
+ x.open('POST','http://127.0.0.1:18779/ui-apis',true);x.timeout=5000;x.setRequestHeader('Content-Type','text/plain');
+ x.onload=function(){done(x.status===200);};x.onerror=x.ontimeout=function(){done(false);};x.send(JSON.stringify(apiAvailability()));
+}
+function monitor(){
+ if(healthBusy)return;
+ healthBusy=true;var x=new XMLHttpRequest(),status=document.getElementById('healthStatus');
+ x.open('GET','http://127.0.0.1:18779/health?t='+Date.now(),true);x.timeout=4000;
+ function failed(){healthBusy=false;status.textContent='OFFLINE | Last contact: '+(lastGood?Math.round((Date.now()-lastGood)/1000)+' s ago':'never')+' | Report may be stale';}
+ x.onerror=x.ontimeout=failed;
+ x.onload=function(){try{
+ if(x.status!==200)throw Error('HTTP '+x.status);
+ var data=JSON.parse(x.responseText),i=data.serviceInfo;
+ if(!i||data.version!=='0.5.7')throw Error('Version mismatch');
+ var identity=i.pid+':'+i.startedAt, changed=lastIdentity!==null&&lastIdentity!==identity;
+ lastIdentity=identity;lastGood=Date.now();healthBusy=false;
+ status.textContent='ONLINE | PID '+i.pid+' | Uptime '+i.uptimeSeconds+' s'+(changed?' | Service restarted':'')+(saved?' | Cached report; refresh':'');
+ if(changed){saved=true;load();}
+ }catch(e){failed();}};
+ x.send();
+}
 function render(){
  if(!report)return;
- var lines=['Service: '+report.service+' | Version: '+report.version+' | Node: '+report.node+' | '+report.architecture];
- lines.push('Kernel: '+report.kernel+' | Node ABI: '+report.nodeAbi); if(report.network)lines.push('Network: '+(report.network.addresses||[]).map(function(a){return a.interface+' '+a.address;}).join(', ')+(report.network.error||'')); if(report.runtime){lines.push('Runtime: '+report.runtime.status+' | '+report.runtime.stage);(report.runtime.checks||[]).forEach(function(c){lines.push('  '+c.name+': '+(c.ok?'OK':'FAIL')+' '+(c.error||JSON.stringify(c.value===undefined?'':c.value)));});} if(report.execution){lines.push('Build: '+report.buildId+' | Process: '+report.execution.status+' | '+report.execution.stage);(report.execution.log||[]).forEach(function(l){lines.push('  '+l.stage+' '+l.ms+' ms: '+l.message);});(report.execution.results||[]).forEach(function(r){lines.push('  '+r.stage+': '+(r.ok?'OK':'FAIL')+' '+JSON.stringify(r));});} if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
+ var lines=[(saved?'CACHED / STALE REPORT | ':'')+'Service: '+report.service+' | Version: '+report.version+' | Node: '+report.node+' | '+report.architecture];
+ lines.push('Kernel: '+report.kernel+' | Node ABI: '+report.nodeAbi); if(report.network)lines.push('Network: '+(report.network.addresses||[]).map(function(a){return a.interface+' '+a.address;}).join(', ')+(report.network.error||'')); if(report.runtime){lines.push('Runtime: '+report.runtime.status+' | '+report.runtime.stage);(report.runtime.checks||[]).forEach(function(c){lines.push('  '+c.name+': '+(c.ok?'OK':'FAIL')+' '+(c.error||JSON.stringify(c.value===undefined?'':c.value)));});} if(report.serviceInfo){lines.push('Build: '+report.serviceInfo.buildId+' | PID: '+report.serviceInfo.pid+' | Uptime: '+report.serviceInfo.uptimeSeconds+' s');}
+ if(report.uiApis){lines.push('Public API availability (presence only):');Object.keys(report.uiApis).forEach(function(k){lines.push('  '+k+': '+(report.uiApis[k]?'present':'not exposed'));});} if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
  (report.families||[]).forEach(function(f){lines.push(f.family+': '+f.completeSymbols);});
  (report.captureLibraries||[]).forEach(function(l){
  lines.push(l.path+' : '+(l.exists?'found':'missing'));
@@ -20,10 +54,10 @@ function render(){
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18778/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){out.textContent='Service unavailable on port 18778 (attempt '+(++attempts)+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function load(){var x=new XMLHttpRequest();if(!report)out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18779/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;saved=false;lastGood=Date.now();remember();render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){attempts++;if(report){saved=true;render();}else out.textContent='Service unavailable on port 18779 (attempt '+attempts+')';if(attempts<8)setTimeout(load,1500);};x.send();}
 function health(){
  var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
- x.open('GET','http://127.0.0.1:18778/health?t='+Date.now(),true);
+ x.open('GET','http://127.0.0.1:18779/health?t='+Date.now(),true);
  x.timeout=5000;
  x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
  x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
@@ -31,7 +65,7 @@ function health(){
 function exportReport(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
- x.open('POST','http://127.0.0.1:18778/export',true);
+ x.open('POST','http://127.0.0.1:18779/export',true);
  x.setRequestHeader('Content-Type','text/plain');
  x.timeout=15000;
  x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
@@ -41,12 +75,12 @@ function exportReport(){
 var runtimeButton=document.getElementById('runtime'), runtimePolls=0;
 function runtimeRequest(method){
  var x=new XMLHttpRequest(),status=document.getElementById('exportStatus');
- x.open(method,'http://127.0.0.1:18778/runtime?t='+Date.now(),true);
+ x.open(method,'http://127.0.0.1:18779/runtime?t='+Date.now(),true);
  x.timeout=5000;
  if(method==='POST')x.setRequestHeader('Content-Type','text/plain');
  x.onload=function(){try{
  var r=JSON.parse(x.responseText);if(x.status!==200&&x.status!==202&&x.status!==409)throw Error(r.error||'HTTP '+x.status);
- if(report){report.runtime=r;render();}
+ if(report){report.runtime=r;remember();render();}
  status.textContent='Runtime: '+r.status+' | '+r.stage;
  if(r.status==='running'&&++runtimePolls<30)setTimeout(function(){runtimeRequest('GET');},1000);
  else{runtimeButton.disabled=false;if(r.status==='running')status.textContent+=' | Polling limit reached';}
@@ -54,30 +88,11 @@ function runtimeRequest(method){
  x.onerror=x.ontimeout=function(){status.textContent='Runtime connection lost; last report retained';runtimeButton.disabled=false;};
  x.send(method==='POST'?'runtime':null);
 }
-runtimeButton.onclick=function(){runtimePolls=0;runtimeButton.disabled=true;runtimeRequest('POST');};
-var processBusy=false, processPolls=0;
-function processRequest(kind){
- var x=new XMLHttpRequest(),status=document.getElementById('exportStatus');
- x.open(kind?'POST':'GET','http://127.0.0.1:18778/process'+(kind?'/'+kind:'')+'?t='+Date.now(),true);
- x.timeout=5000;
- if(kind)x.setRequestHeader('Content-Type','text/plain');
- x.onload=function(){try{
- var r=JSON.parse(x.responseText);if(x.status!==200&&x.status!==202&&x.status!==409)throw Error(r.error||'HTTP '+x.status);
- if(report){report.execution=r;render();}
- status.textContent='Process: '+r.status+' | '+r.stage;
- if(r.status==='running'&&++processPolls<25)setTimeout(function(){processRequest(null);},500);
- else{processBusy=r.status==='blocked'||r.status==='running';if(processBusy)status.textContent+=' | Restart service before retry';}
- }catch(e){status.textContent=e.message;processBusy=false;}};
- x.onerror=x.ontimeout=function(){status.textContent='Process connection lost; last report retained. Restart service before retry.';processBusy=true;};
- x.send(kind?'test':null);
-}
-function launchProcess(kind){if(processBusy)return;processBusy=true;processPolls=0;document.getElementById('exportStatus').textContent='Requested: '+kind;processRequest(kind);}
-document.getElementById('trueTest').onclick=function(){launchProcess('true');};
-document.getElementById('echoTest').onclick=function(){launchProcess('echo');};
+runtimeButton.onclick=function(){runtimePolls=0;runtimeButton.disabled=true;document.getElementById('exportStatus').textContent='Checking public API availability...';submitApis(function(ok){if(!ok){document.getElementById('exportStatus').textContent='API report could not be submitted; runtime test not started';runtimeButton.disabled=false;return;}if(report){report.uiApis=apiAvailability();remember();render();}runtimeRequest('POST');});};
 document.getElementById('export').onclick=exportReport;
 document.getElementById('refresh').onclick=function(){attempts=0;load();};
 document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
-var menu=['refresh','toggle','runtime','trueTest','echoTest','export','close'].map(function(id){return document.getElementById(id);});
+var menu=['refresh','toggle','runtime','export','close'].map(function(id){return document.getElementById(id);});
 function closeModule(){
  var status=document.getElementById('exportStatus');
  if(history.length>1){history.back();return;}
@@ -93,5 +108,5 @@ document.addEventListener('keydown',function(e){
  else if(key===38){if(active===out&&out.scrollTop>0)out.scrollTop=Math.max(0,out.scrollTop-100);else menu[0].focus();e.preventDefault();}
  else if(key===13){e.preventDefault();if(i>=0&&!e.repeat)active.click();}
 });
-menu[0].focus();load();
-</script><p>Process diagnostics: fixed commands only | Left/Right select | OK activate | Up/Down report | Return: close module</p></body></html>
+menu[0].focus();if(report)render();load();monitor();setInterval(monitor,3000);
+</script><p>Stability diagnostics: no external process execution | Left/Right select | OK activate | Up/Down report | Return: close module</p></body></html>
