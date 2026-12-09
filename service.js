@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18779;
+const PORT = 18780;
 const os = require('os');
 
 
@@ -236,9 +236,11 @@ function startRuntime(res){
  },500);
 }
 
-const BUILD_ID='057-stability-1';
+const BUILD_ID='058-feasibility-1';
 const startedAt=Date.now();
-let uiApis=null;
+let uiApis=null, feasibility=null, backgroundTest=null;
+const heartbeat={ticks:0,lastAt:Date.now(),maxGapMs:0};
+setInterval(function(){const now=Date.now();heartbeat.maxGapMs=Math.max(heartbeat.maxGapMs,now-heartbeat.lastAt);heartbeat.lastAt=now;heartbeat.ticks++;},1000);
 function serviceInfo(){
  return {buildId:BUILD_ID,pid:typeof process.pid==='number'?process.pid:null,startedAt:startedAt,uptimeSeconds:Math.floor((Date.now()-startedAt)/1000)};
 }
@@ -258,10 +260,40 @@ function acceptApis(req,res){
   }catch(e){json(res,400,{error:e.message});}
  });
 }
+function acceptFeasibility(req,res){
+ let body='',large=false;
+ req.setEncoding('utf8');
+ req.on('data',function(chunk){if(!large){if(body.length+chunk.length>8192)large=true;else body+=chunk;}});
+ req.on('error',function(){if(!res.finished)json(res,400,{error:'Request failed'});});
+ req.on('end',function(){
+  if(large){json(res,413,{error:'Too large'});return;}
+  try{
+   const v=JSON.parse(body);
+   if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Expected object');
+   const allowed=['status','source','width','height','frames','elapsedMs','fps','meanProcessingMs','zones','expected','maxChannelError','scriptStatus','apis','error','videoStatus'];
+   const clean={receivedAt:Date.now()};
+   allowed.forEach(function(k){if(Object.prototype.hasOwnProperty.call(v,k))clean[k]=v[k];});
+   feasibility=clean;json(res,200,{ok:true});
+  }catch(e){json(res,400,{error:e.message});}
+ });
+}
+function backgroundState(){
+ if(!backgroundTest)return null;
+ return {baseline:backgroundTest,current:serviceInfo(),elapsedMs:Date.now()-backgroundTest.at,ticks:heartbeat.ticks-backgroundTest.ticks,maxGapMs:heartbeat.maxGapMs};
+}
+function compactReport(){
+ const r=makeReport(),seen={};
+ r.captureLibraries=(r.captureLibraries||[]).filter(function(l){if(!l.exists)return false;const key=l.realPath||l.path;if(seen[key])return false;seen[key]=true;return true;}).map(function(l){
+ return {path:l.path,realPath:l.realPath,elfClass:l.elfClass,machine:l.machine,symbolCount:l.symbolCount,hasVideoMain:l.hasVideoMain,error:l.error||null,missingDirectDependencies:(l.dependencies||[]).filter(function(d){return !d.standardPaths.length;}).map(function(d){return d.name;})};
+ });
+ delete r.elf;delete r.relatedSymbols;delete r.libraries;delete r.families;
+ return r;
+}
+
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.5.7',
+    version: '0.5.8',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
@@ -272,6 +304,9 @@ function makeReport() {
     buildId: BUILD_ID,
     serviceInfo: serviceInfo(),
     uiApis: uiApis,
+    feasibility: feasibility,
+    backgroundTest: backgroundState(),
+    heartbeat: heartbeat,
     libraries: [],
     elf: null,
     families: [],
@@ -424,7 +459,7 @@ function stopExport() {
   try {old.server.close();} catch(e) {}
 }
 function state() {
-  return {version:'0.5.7',service:'running',serviceInfo:serviceInfo(),runtimeStatus:runtime.status,network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
+  return {version:'0.5.8',service:'running',serviceInfo:serviceInfo(),runtimeStatus:runtime.status,heartbeat:heartbeat,backgroundTest:backgroundState(),network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
   if (lan) stopExport();
@@ -437,12 +472,12 @@ function startExport(res) {
     stage='token';
     const token=require('crypto').randomBytes(16).toString('hex');
     stage='snapshot';
-    const snapshot=JSON.stringify(makeReport(),null,2);
+    const snapshot=JSON.stringify(compactReport(),null,2);
     const path='/report/'+token;
     stage='listen';
     const srv=http.createServer(function(req,reply){
       if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
-      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.7.json"'});
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.8.json"'});
       reply.end(snapshot);
     });
     const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
@@ -481,6 +516,12 @@ const server=http.createServer(function(req,res){
   if(req.method==='OPTIONS'){
     res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type'});res.end();return;
   }
+  if(req.method==='POST' && (path==='/feasibility'||path==='/background-start')){
+    if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
+    if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
+    if(path==='/feasibility'){acceptFeasibility(req,res);return;}
+    req.resume();heartbeat.maxGapMs=0;backgroundTest={at:Date.now(),ticks:heartbeat.ticks,service:serviceInfo()};json(res,200,backgroundState());return;
+  }
   if(req.method==='POST' && path==='/ui-apis'){
     if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
     if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
@@ -500,7 +541,7 @@ const server=http.createServer(function(req,res){
     req.resume();startExport(res);return;
   }
   if(req.method!=='GET'||path!=='/'){json(res,404,{error:'Unknown endpoint'});return;}
-  try{json(res,200,makeReport());}catch(e){json(res,500,{error:e.message});}
+  try{json(res,200,compactReport());}catch(e){json(res,500,{error:e.message});}
 });
 server.on('error',function(e){console.error('[Probe] '+e.message);});
-server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.7 listening '+PORT);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.8 listening '+PORT);});
