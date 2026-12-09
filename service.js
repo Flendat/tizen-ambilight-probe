@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18780;
+const PORT = 18781;
 const os = require('os');
 
 
@@ -236,7 +236,7 @@ function startRuntime(res){
  },500);
 }
 
-const BUILD_ID='058-feasibility-1';
+const BUILD_ID='059-pipeline-1';
 const startedAt=Date.now();
 let uiApis=null, feasibility=null, backgroundTest=null, backgroundObservation=null;
 const heartbeat={ticks:0,lastAt:Date.now(),maxGapMs:0};
@@ -296,6 +296,50 @@ function acceptObservation(req,res){
   }catch(e){json(res,400,{error:e.message});}
  });
 }
+let pipeline=null, outputTest=null, outputTimer=null;
+function pipelineState(){
+ if(!pipeline)return null;
+ return {id:pipeline.id,received:pipeline.received,lastSeq:pipeline.lastSeq,gaps:pipeline.gaps,bytes:pipeline.bytes,firstAt:pipeline.firstAt,lastAt:pipeline.lastAt,lastZones:pipeline.lastZones,summary:pipeline.summary,productApi:pipeline.productApi};
+}
+function acceptPipeline(req,res,kind){
+ let body='',large=false;
+ req.setEncoding('utf8');
+ req.on('data',function(c){if(!large){if(body.length+c.length>16384)large=true;else body+=c;}});
+ req.on('error',function(){if(!res.finished)json(res,400,{error:'Request failed'});});
+ req.on('end',function(){
+  if(large){json(res,413,{error:'Too large'});return;}
+  try{
+   const v=JSON.parse(body);
+   if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Expected object');
+   if(kind==='start'){
+    pipeline={id:require('crypto').randomBytes(8).toString('hex'),received:0,lastSeq:-1,gaps:0,bytes:0,firstAt:null,lastAt:null,lastZones:[],summary:null,productApi:null};
+   }else{
+    if(!pipeline||v.id!==pipeline.id)throw Error('Pipeline session mismatch');
+    if(kind==='frame'){
+     if(!Number.isSafeInteger(v.seq)||v.seq<=pipeline.lastSeq||!Array.isArray(v.zones)||[16,32,64].indexOf(v.zones.length)<0||!v.zones.every(function(c){return Array.isArray(c)&&c.length===3&&c.every(function(n){return Number.isInteger(n)&&n>=0&&n<=255;});}))throw Error('Invalid RGB frame');
+     pipeline.gaps+=v.seq-pipeline.lastSeq-1;pipeline.lastSeq=v.seq;pipeline.received++;pipeline.bytes+=Buffer.byteLength(body,'utf8');pipeline.lastAt=Date.now();if(pipeline.firstAt===null)pipeline.firstAt=pipeline.lastAt;pipeline.lastZones=v.zones;
+    }else{
+     if(!Array.isArray(v.summary)||v.summary.length>9)throw Error('Invalid benchmark summary');
+     pipeline.summary=v.summary;pipeline.productApi=v.productApi||null;
+    }
+   }
+   json(res,200,{ok:true,id:pipeline.id,received:pipeline.received,lastSeq:pipeline.lastSeq});
+  }catch(e){json(res,400,{error:e.message});}
+ });
+}
+function startOutputTest(){
+ if(outputTimer)clearInterval(outputTimer);
+ outputTest={startedAt:Date.now(),endedAt:null,ticks:0,expectedTicks:1800,maxGapMs:0,lastAt:null,lastColors:[],checksum:0,mode:'local simulation only; no network output'};
+ const tick=function(){
+  const o=outputTest,now=Date.now();
+  if(now-o.startedAt>=180000){clearInterval(outputTimer);outputTimer=null;o.endedAt=now;return;}
+  if(o.lastAt!==null)o.maxGapMs=Math.max(o.maxGapMs,now-o.lastAt);
+  o.lastAt=now;o.ticks++;
+  o.lastColors=Array.from({length:64},function(_,i){return [(o.ticks+i*3)%256,(o.ticks*2+i*5)%256,(o.ticks*3+i*7)%256];});
+  o.checksum=o.lastColors.reduce(function(a,c){return (a+c[0]+c[1]+c[2])%65536;},o.checksum);
+ };
+ outputTimer=setInterval(tick,100);return outputTest;
+}
 function compactReport(){
  const r=makeReport(),seen={};
  r.captureLibraries=(r.captureLibraries||[]).filter(function(l){if(!l.exists)return false;const key=l.realPath||l.path;if(seen[key])return false;seen[key]=true;return true;}).map(function(l){
@@ -308,7 +352,7 @@ function compactReport(){
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.5.8',
+    version: '0.5.9',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
@@ -320,6 +364,8 @@ function makeReport() {
     serviceInfo: serviceInfo(),
     uiApis: uiApis,
     feasibility: feasibility,
+    pipeline: pipelineState(),
+    outputTest: outputTest,
     backgroundTest: backgroundState(),
     backgroundObservation: backgroundObservation,
     heartbeat: heartbeat,
@@ -475,7 +521,7 @@ function stopExport() {
   try {old.server.close();} catch(e) {}
 }
 function state() {
-  return {version:'0.5.8',service:'running',serviceInfo:serviceInfo(),runtimeStatus:runtime.status,heartbeat:heartbeat,backgroundTest:backgroundState(),network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
+  return {version:'0.5.9',service:'running',serviceInfo:serviceInfo(),runtimeStatus:runtime.status,heartbeat:heartbeat,backgroundTest:backgroundState(),network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
   if (lan) stopExport();
@@ -493,7 +539,7 @@ function startExport(res) {
     stage='listen';
     const srv=http.createServer(function(req,reply){
       if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
-      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.8.json"'});
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.9.json"'});
       reply.end(snapshot);
     });
     const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
@@ -539,6 +585,12 @@ const server=http.createServer(function(req,res){
     if(path==='/background-observation'){acceptObservation(req,res);return;}
     req.resume();heartbeat.maxGapMs=0;backgroundTest={at:Date.now(),ticks:heartbeat.ticks,service:serviceInfo()};json(res,200,backgroundState());return;
   }
+  if(req.method==='POST' && ['/pipeline-start','/pipeline-frame','/pipeline-finish','/output-test'].indexOf(path)>=0){
+    if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
+    if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
+    if(path==='/output-test'){req.resume();json(res,200,startOutputTest());return;}
+    acceptPipeline(req,res,path.slice(10));return;
+  }
   if(req.method==='POST' && path==='/ui-apis'){
     if(req.headers.origin !== 'http://127.0.0.1:8081' && req.headers.origin !== 'http://localhost:8081'){json(res,403,{error:'Origin not allowed'});return;}
     if(!/^text\/plain(?:\s*;|$)/i.test(req.headers['content-type']||'')){json(res,415,{error:'Unexpected content type'});return;}
@@ -561,4 +613,4 @@ const server=http.createServer(function(req,res){
   try{json(res,200,compactReport());}catch(e){json(res,500,{error:e.message});}
 });
 server.on('error',function(e){console.error('[Probe] '+e.message);});
-server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.8 listening '+PORT);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.9 listening '+PORT);});
