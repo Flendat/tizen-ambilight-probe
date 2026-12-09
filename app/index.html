@@ -1,13 +1,13 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.7</title>
-<style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:52vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}#result:focus{outline:3px solid #68dfff}</style></head>
-<body><h1>Ambilight Hardware Probe 0.5.7</h1>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.8</title>
+<style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:40vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}#result:focus{outline:3px solid #68dfff}</style></head>
+<body><h1>Ambilight Hardware Probe 0.5.8</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
-<button id="runtime">Run all safe tests</button><button id="export">Export LAN (5 min)</button><button id="close">Close module</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><p id="healthStatus" style="font-size:18px">Checking service...</p><pre id="result" tabindex="0">Connecting to service...</pre>
+<button id="runtime">Run all safe tests</button><button id="videoTest">Color test</button><button id="background">Background start</button><button id="export">Export LAN (5 min)</button><button id="close">Close module</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><p id="healthStatus" style="font-size:18px">Checking service...</p><canvas id="preview" width="160" height="90" style="width:160px;height:90px;display:none"></canvas><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
 var attempts=0, report=null, full=false, out=document.getElementById('result');
 var saved=false,lastGood=0,lastIdentity=null,healthBusy=false;
-var cacheKey='ambilight-probe-057-report';
+var cacheKey='ambilight-probe-058-report';
 function remember(){
  if(!report)return;
  try{localStorage.setItem(cacheKey,JSON.stringify({time:Date.now(),report:report}));}catch(e){}
@@ -17,24 +17,106 @@ function apiAvailability(){
  function has(fn){try{return !!fn();}catch(e){return false;}}
  return {tizen:has(function(){return window.tizen;}),application:has(function(){return window.tizen.application;}),systeminfo:has(function(){return window.tizen.systeminfo;}),tvinputdevice:has(function(){return window.tizen.tvinputdevice;}),webapis:has(function(){return window.webapis;}),productinfo:has(function(){return window.webapis.productinfo;}),avplay:has(function(){return window.webapis.avplay;})};
 }
+var scriptStatus='not requested', colorResult=null, colorBusy=false;
+function loadProductScript(done){
+ if(scriptStatus!=='not requested'){done();return;}
+ scriptStatus='loading';
+ var script=document.createElement('script'),finished=false;
+ function finish(s){if(finished)return;finished=true;clearTimeout(timer);scriptStatus=s;done();}
+ var timer=setTimeout(function(){finish('timeout');},3500);
+ script.onload=function(){finish('loaded');};
+ script.onerror=function(){finish('error');};
+ script.src='$WEBAPIS/webapis/webapis.js';
+ document.head.appendChild(script);
+}
+function postJson(path,value,done){
+ var x=new XMLHttpRequest();
+ x.open('POST','http://127.0.0.1:18780/'+path,true);x.timeout=6000;x.setRequestHeader('Content-Type','text/plain');
+ x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);done(null,JSON.parse(x.responseText));}catch(e){done(e);}};
+ x.onerror=x.ontimeout=function(){done(Error('Connection failed'));};x.send(JSON.stringify(value));
+}
+function reportColor(result){
+ colorResult=result;result.scriptStatus=scriptStatus;result.apis=apiAvailability();
+ postJson('feasibility',result,function(err){
+  colorBusy=false;document.getElementById('videoTest').disabled=false;
+  document.getElementById('exportStatus').textContent=err?'Color report failed: '+err.message:'Color test: '+result.status+' | '+result.source+' | '+(result.fps||0)+' fps';
+  if(!err)load();
+ });
+}
+function runColor(){
+ if(colorBusy)return;colorBusy=true;document.getElementById('videoTest').disabled=true;
+ var canvas=document.getElementById('preview');canvas.style.display='inline-block';
+ var ctx=canvas.getContext('2d'),source=document.createElement('canvas'),src=source.getContext('2d');
+ source.width=160;source.height=90;
+ var expected=[[255,0,0],[0,255,0],[0,0,255],[255,255,255]],zones=[],maxError=0,frames=0,total=0,start=Date.now(),video=null,stream=null,done=false,raf=0,timer=0,videoStatus='not available';
+ function paint(){
+  expected.forEach(function(c,i){src.fillStyle='rgb('+c.join(',')+')';src.fillRect(i*40,0,40,90);});
+ }
+ function finish(err){
+  if(done)return;done=true;clearTimeout(timer);if(raf)cancelAnimationFrame(raf);
+  if(video){video.pause();video.srcObject=null;}
+  if(stream)stream.getTracks().forEach(function(t){t.stop();});
+  var elapsed=Math.max(1,Date.now()-start);
+  reportColor({status:err?'failed':maxError>35?'color mismatch':'completed',source:videoStatus==='playing'?'own canvas video stream':'synthetic canvas frames',videoStatus:videoStatus,width:160,height:90,frames:frames,elapsedMs:elapsed,fps:Math.round(frames*10000/elapsed)/10,meanProcessingMs:frames?Math.round(total*100/frames)/100:0,zones:zones,expected:expected,maxChannelError:maxError,error:err?String(err.message||err):null});
+ }
+ function frame(){
+  if(done)return;
+  try{
+   var t=window.performance&&performance.now?performance.now():Date.now();
+   paint();ctx.drawImage(videoStatus==='playing'?video:source,0,0,160,90);
+   var pixels=ctx.getImageData(0,0,160,90).data;zones=[];
+   for(var k=0;k<4;k++){
+    var sum=[0,0,0],n=0;
+    for(var y=8;y<82;y+=4)for(var x=k*40+5;x<(k+1)*40-5;x+=4){var p=(y*160+x)*4;sum[0]+=pixels[p];sum[1]+=pixels[p+1];sum[2]+=pixels[p+2];n++;}
+    var rgb=sum.map(function(v){return Math.round(v/n);});zones.push(rgb);
+    rgb.forEach(function(v,i){maxError=Math.max(maxError,Math.abs(v-expected[k][i]));});
+   }
+   total+=(window.performance&&performance.now?performance.now():Date.now())-t;frames++;
+   if(frames>=60){finish(null);return;}raf=requestAnimationFrame(frame);
+  }catch(e){finish(e);}
+ }
+ function begin(){if(done)return;clearTimeout(timer);start=Date.now();timer=setTimeout(function(){finish(Error('Frame test timeout'));},12000);frame();}
+ try{
+  if(!ctx||!src)throw Error('Canvas 2D unavailable');paint();
+  if(typeof source.captureStream==='function'){
+   try{
+    stream=source.captureStream(30);video=document.createElement('video');video.muted=true;video.playsInline=true;video.srcObject=stream;
+    video.onplaying=function(){if(done||videoStatus!=='starting')return;videoStatus='playing';begin();};
+    videoStatus='starting';
+    timer=setTimeout(function(){if(videoStatus==='starting'){videoStatus='video timeout; canvas fallback';begin();}},3000);
+    var play=video.play();if(play&&play.catch)play.catch(function(){if(!done&&videoStatus==='starting'){videoStatus='video rejected; canvas fallback';begin();}});
+   }catch(e){videoStatus='video unavailable; canvas fallback';begin();}
+  }else begin();
+ }catch(e){finish(e);}
+}
+document.getElementById('videoTest').onclick=runColor;
+document.getElementById('background').onclick=function(){
+ postJson('background-start',{},function(err,data){
+  if(err){document.getElementById('exportStatus').textContent=err.message;return;}
+  try{localStorage.setItem('ambilight-058-background',JSON.stringify(data.baseline));}catch(e){}
+  document.getElementById('exportStatus').textContent='Baseline saved. Close module, watch TV for 2 minutes, then reopen and export.';
+  load();
+ });
+};
+
 function submitApis(done){
  var x=new XMLHttpRequest();
- x.open('POST','http://127.0.0.1:18779/ui-apis',true);x.timeout=5000;x.setRequestHeader('Content-Type','text/plain');
+ x.open('POST','http://127.0.0.1:18780/ui-apis',true);x.timeout=5000;x.setRequestHeader('Content-Type','text/plain');
  x.onload=function(){done(x.status===200);};x.onerror=x.ontimeout=function(){done(false);};x.send(JSON.stringify(apiAvailability()));
 }
 function monitor(){
  if(healthBusy)return;
  healthBusy=true;var x=new XMLHttpRequest(),status=document.getElementById('healthStatus');
- x.open('GET','http://127.0.0.1:18779/health?t='+Date.now(),true);x.timeout=4000;
+ x.open('GET','http://127.0.0.1:18780/health?t='+Date.now(),true);x.timeout=4000;
  function failed(){healthBusy=false;status.textContent='OFFLINE | Last contact: '+(lastGood?Math.round((Date.now()-lastGood)/1000)+' s ago':'never')+' | Report may be stale';}
  x.onerror=x.ontimeout=failed;
  x.onload=function(){try{
  if(x.status!==200)throw Error('HTTP '+x.status);
  var data=JSON.parse(x.responseText),i=data.serviceInfo;
- if(!i||data.version!=='0.5.7')throw Error('Version mismatch');
+ if(!i||data.version!=='0.5.8')throw Error('Version mismatch');
  var identity=i.pid+':'+i.startedAt, changed=lastIdentity!==null&&lastIdentity!==identity;
  lastIdentity=identity;lastGood=Date.now();healthBusy=false;
- status.textContent='ONLINE | PID '+i.pid+' | Uptime '+i.uptimeSeconds+' s'+(changed?' | Service restarted':'')+(saved?' | Cached report; refresh':'');
+ status.textContent='ONLINE | PID '+i.pid+' | Uptime '+i.uptimeSeconds+' s | Heartbeat '+(data.heartbeat?data.heartbeat.ticks:'?')+(changed?' | Service restarted':'')+(saved?' | Cached report; refresh':'');
  if(changed){saved=true;load();}
  }catch(e){failed();}};
  x.send();
@@ -43,7 +125,10 @@ function render(){
  if(!report)return;
  var lines=[(saved?'CACHED / STALE REPORT | ':'')+'Service: '+report.service+' | Version: '+report.version+' | Node: '+report.node+' | '+report.architecture];
  lines.push('Kernel: '+report.kernel+' | Node ABI: '+report.nodeAbi); if(report.network)lines.push('Network: '+(report.network.addresses||[]).map(function(a){return a.interface+' '+a.address;}).join(', ')+(report.network.error||'')); if(report.runtime){lines.push('Runtime: '+report.runtime.status+' | '+report.runtime.stage);(report.runtime.checks||[]).forEach(function(c){lines.push('  '+c.name+': '+(c.ok?'OK':'FAIL')+' '+(c.error||JSON.stringify(c.value===undefined?'':c.value)));});} if(report.serviceInfo){lines.push('Build: '+report.serviceInfo.buildId+' | PID: '+report.serviceInfo.pid+' | Uptime: '+report.serviceInfo.uptimeSeconds+' s');}
- if(report.uiApis){lines.push('Public API availability (presence only):');Object.keys(report.uiApis).forEach(function(k){lines.push('  '+k+': '+(report.uiApis[k]?'present':'not exposed'));});} if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
+ if(report.uiApis){lines.push('Public API availability (presence only):');Object.keys(report.uiApis).forEach(function(k){lines.push('  '+k+': '+(report.uiApis[k]?'present':'not exposed'));});} if(report.feasibility)lines.push('Color test: '+JSON.stringify(report.feasibility));
+ if(report.backgroundTest)lines.push('Background: '+JSON.stringify(report.backgroundTest));
+ try{var base=JSON.parse(localStorage.getItem('ambilight-058-background')||'null');if(base&&report.serviceInfo)lines.push('Saved background baseline: '+JSON.stringify(base)+' | Same service: '+(base.service.pid===report.serviceInfo.pid&&base.service.startedAt===report.serviceInfo.startedAt));}catch(e){}
+ if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
  (report.families||[]).forEach(function(f){lines.push(f.family+': '+f.completeSymbols);});
  (report.captureLibraries||[]).forEach(function(l){
  lines.push(l.path+' : '+(l.exists?'found':'missing'));
@@ -54,10 +139,10 @@ function render(){
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();if(!report)out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18779/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;saved=false;lastGood=Date.now();remember();render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){attempts++;if(report){saved=true;render();}else out.textContent='Service unavailable on port 18779 (attempt '+attempts+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function load(){var x=new XMLHttpRequest();if(!report)out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18780/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;saved=false;lastGood=Date.now();remember();render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){attempts++;if(report){saved=true;render();}else out.textContent='Service unavailable on port 18780 (attempt '+attempts+')';if(attempts<8)setTimeout(load,1500);};x.send();}
 function health(){
  var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
- x.open('GET','http://127.0.0.1:18779/health?t='+Date.now(),true);
+ x.open('GET','http://127.0.0.1:18780/health?t='+Date.now(),true);
  x.timeout=5000;
  x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
  x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
@@ -65,7 +150,7 @@ function health(){
 function exportReport(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
- x.open('POST','http://127.0.0.1:18779/export',true);
+ x.open('POST','http://127.0.0.1:18780/export',true);
  x.setRequestHeader('Content-Type','text/plain');
  x.timeout=15000;
  x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
@@ -75,7 +160,7 @@ function exportReport(){
 var runtimeButton=document.getElementById('runtime'), runtimePolls=0;
 function runtimeRequest(method){
  var x=new XMLHttpRequest(),status=document.getElementById('exportStatus');
- x.open(method,'http://127.0.0.1:18779/runtime?t='+Date.now(),true);
+ x.open(method,'http://127.0.0.1:18780/runtime?t='+Date.now(),true);
  x.timeout=5000;
  if(method==='POST')x.setRequestHeader('Content-Type','text/plain');
  x.onload=function(){try{
@@ -88,11 +173,11 @@ function runtimeRequest(method){
  x.onerror=x.ontimeout=function(){status.textContent='Runtime connection lost; last report retained';runtimeButton.disabled=false;};
  x.send(method==='POST'?'runtime':null);
 }
-runtimeButton.onclick=function(){runtimePolls=0;runtimeButton.disabled=true;document.getElementById('exportStatus').textContent='Checking public API availability...';submitApis(function(ok){if(!ok){document.getElementById('exportStatus').textContent='API report could not be submitted; runtime test not started';runtimeButton.disabled=false;return;}if(report){report.uiApis=apiAvailability();remember();render();}runtimeRequest('POST');});};
+runtimeButton.onclick=function(){runtimePolls=0;runtimeButton.disabled=true;document.getElementById('exportStatus').textContent='Checking public API availability...';loadProductScript(function(){submitApis(function(ok){if(!ok){document.getElementById('exportStatus').textContent='API report could not be submitted; runtime test not started';runtimeButton.disabled=false;return;}if(report){report.uiApis=apiAvailability();remember();render();}runtimeRequest('POST');});});};
 document.getElementById('export').onclick=exportReport;
 document.getElementById('refresh').onclick=function(){attempts=0;load();};
 document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
-var menu=['refresh','toggle','runtime','export','close'].map(function(id){return document.getElementById(id);});
+var menu=['refresh','toggle','runtime','videoTest','background','export','close'].map(function(id){return document.getElementById(id);});
 function closeModule(){
  var status=document.getElementById('exportStatus');
  if(history.length>1){history.back();return;}
@@ -109,4 +194,4 @@ document.addEventListener('keydown',function(e){
  else if(key===13){e.preventDefault();if(i>=0&&!e.repeat)active.click();}
 });
 menu[0].focus();if(report)render();load();monitor();setInterval(monitor,3000);
-</script><p>Stability diagnostics: no external process execution | Left/Right select | OK activate | Up/Down report | Return: close module</p></body></html>
+</script><p>Own test frames only; no system screen capture | Left/Right select | OK activate | Up/Down report | Return: close module</p></body></html>
