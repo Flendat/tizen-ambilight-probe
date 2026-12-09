@@ -1,13 +1,13 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.8</title>
+<html><head><meta charset="UTF-8"><title>Ambilight Probe 0.5.9</title>
 <style>body{background:#101820;color:white;font:22px Arial;margin:35px}h1{font-size:32px}pre{white-space:pre-wrap;overflow-wrap:break-word;height:40vh;overflow:auto;background:#203040;padding:16px}button{font-size:22px;padding:8px;margin-right:12px}button{background:#304458;color:white;border:2px solid transparent;border-radius:6px}button:focus{outline:3px solid #68dfff;background:#245c92}#result:focus{outline:3px solid #68dfff}</style></head>
-<body><h1>Ambilight Hardware Probe 0.5.8</h1>
+<body><h1>Ambilight Hardware Probe 0.5.9</h1>
 <button id="refresh">Refresh</button><button id="toggle">Full report</button>
-<button id="runtime">Run all safe tests</button><button id="videoTest">Color test</button><button id="background">Background start</button><button id="export">Export LAN (5 min)</button><button id="close">Close module</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><p id="healthStatus" style="font-size:18px">Checking service...</p><canvas id="preview" width="160" height="90" style="width:160px;height:90px;display:none"></canvas><pre id="result" tabindex="0">Connecting to service...</pre>
+<button id="runtime">Run all safe tests</button><button id="videoTest">Color test</button><button id="pipeline">Pipeline test</button><button id="outputTest">Output simulation</button><button id="background">Background start</button><button id="export">Export LAN (5 min)</button><button id="close">Close module</button><p id="exportStatus" style="font-size:18px;overflow-wrap:break-word"></p><p id="healthStatus" style="font-size:18px">Checking service...</p><canvas id="preview" width="160" height="90" style="width:160px;height:90px;display:none"></canvas><pre id="result" tabindex="0">Connecting to service...</pre>
 <script>
 var attempts=0, report=null, full=false, out=document.getElementById('result');
 var saved=false,lastGood=0,lastIdentity=null,healthBusy=false;
-var cacheKey='ambilight-probe-058-report';
+var cacheKey='ambilight-probe-059-report';
 function remember(){
  if(!report)return;
  try{localStorage.setItem(cacheKey,JSON.stringify({time:Date.now(),report:report}));}catch(e){}
@@ -31,7 +31,7 @@ function loadProductScript(done){
 }
 function postJson(path,value,done){
  var x=new XMLHttpRequest();
- x.open('POST','http://127.0.0.1:18780/'+path,true);x.timeout=6000;x.setRequestHeader('Content-Type','text/plain');
+ x.open('POST','http://127.0.0.1:18781/'+path,true);x.timeout=6000;x.setRequestHeader('Content-Type','text/plain');
  x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);done(null,JSON.parse(x.responseText));}catch(e){done(e);}};
  x.onerror=x.ontimeout=function(){done(Error('Connection failed'));};x.send(JSON.stringify(value));
 }
@@ -44,7 +44,7 @@ function reportColor(result){
  });
 }
 function runColor(){
- if(colorBusy)return;colorBusy=true;document.getElementById('videoTest').disabled=true;
+ if(colorBusy||pipelineBusy)return;colorBusy=true;document.getElementById('videoTest').disabled=true;
  var canvas=document.getElementById('preview');canvas.style.display='inline-block';
  var ctx=canvas.getContext('2d'),source=document.createElement('canvas');
  source.width=160;source.height=90;var src=source.getContext('2d');
@@ -93,27 +93,103 @@ document.getElementById('videoTest').onclick=runColor;
 document.getElementById('background').onclick=function(){
  postJson('background-start',{},function(err,data){
   if(err){document.getElementById('exportStatus').textContent=err.message;return;}
-  try{localStorage.setItem('ambilight-058-background',JSON.stringify(data.baseline));}catch(e){}
+  try{localStorage.setItem('ambilight-059-background',JSON.stringify(data.baseline));}catch(e){}
   document.getElementById('exportStatus').textContent='Baseline saved. Close module, watch TV for 2 minutes, then reopen and export.';
   load();
  });
 };
 
+var pipelineBusy=false;
+function productInfoRead(){
+ var result={scriptStatus:scriptStatus,methods:{}};
+ ['getModel','getFirmware','getVersion'].forEach(function(name){
+  try{
+   var p=window.webapis&&window.webapis.productinfo;
+   if(!p||typeof p[name]!=='function'){result.methods[name]={status:'unavailable'};return;}
+   var v=p[name]();result.methods[name]={status:'ok',value:String(v).slice(0,200)};
+  }catch(e){result.methods[name]={status:'error',error:String(e.message||e).slice(0,200)};}
+ });
+ return result;
+}
+function runPipeline(){
+ if(pipelineBusy||colorBusy)return;
+ pipelineBusy=true;var button=document.getElementById('pipeline'),status=document.getElementById('exportStatus');
+ button.disabled=true;document.getElementById('videoTest').disabled=true;
+ var canvas=document.getElementById('preview');canvas.style.display='inline-block';
+ var source=document.createElement('canvas'),src=source.getContext('2d'),ctx=canvas.getContext('2d');
+ var configs=[],summary=[],id=null,index=0,seq=0,failed=0,product=null,stopped=false,raf=0,watchdog=0;
+ [160,320,640].forEach(function(w){[16,32,64].forEach(function(n){configs.push({w:w,h:w*9/16,n:n});});});
+ function finish(err){
+  if(stopped)return;stopped=true;clearTimeout(watchdog);if(raf)cancelAnimationFrame(raf);
+  function done(e){pipelineBusy=false;button.disabled=false;document.getElementById('videoTest').disabled=false;status.textContent=err?'Pipeline stopped: '+err.message:e?'Report failed: '+e.message:'Pipeline complete: '+summary.length+'/9 configurations | '+seq+' RGB messages attempted';load();}
+  if(id)postJson('pipeline-finish',{id:id,summary:summary,productApi:product},done);else done(null);
+ }
+ function next(){
+  if(stopped)return;
+  if(index>=configs.length){finish(null);return;}
+  var c=configs[index],frames=0,total=0,maxMs=0,maxError=0,changed=0,previous='',sent=0,acked=0,errors=0,pending=false,ending=false,started=Date.now();
+  source.width=canvas.width=c.w;source.height=canvas.height=c.h;
+  var cols=c.n===16?4:8,rows=c.n/cols;
+  function complete(){
+   if(stopped)return;
+   summary.push({width:c.w,height:c.h,zones:c.n,frames:frames,elapsedMs:Date.now()-started,fps:Math.round(frames*10000/Math.max(1,Date.now()-started))/10,meanProcessingMs:frames?Math.round(total*100/frames)/100:0,maxProcessingMs:Math.round(maxMs*100)/100,maxChannelError:maxError,changedFrames:changed,sent:sent,acked:acked,errors:errors,source:'dynamic synthetic canvas'});
+   index++;next();
+  }
+  function frame(){
+   if(stopped)return;
+   try{
+    var t=window.performance&&performance.now?performance.now():Date.now(),expected=[],zones=[];
+    var phase=Math.floor((Date.now()-started)/100);
+    for(var i=0;i<c.n;i++){
+     var rgb=[(phase*17+i*29)%256,(phase*31+i*11)%256,(phase*7+i*47)%256];expected.push(rgb);
+     var x0=Math.floor(i%cols*c.w/cols),x1=Math.floor((i%cols+1)*c.w/cols),y0=Math.floor(Math.floor(i/cols)*c.h/rows),y1=Math.floor((Math.floor(i/cols)+1)*c.h/rows);
+     src.fillStyle='rgb('+rgb.join(',')+')';src.fillRect(x0,y0,x1-x0,y1-y0);
+    }
+    ctx.drawImage(source,0,0);var pixels=ctx.getImageData(0,0,c.w,c.h).data;
+    for(var j=0;j<c.n;j++){
+     var sx=Math.floor(j%cols*c.w/cols),ex=Math.floor((j%cols+1)*c.w/cols),sy=Math.floor(Math.floor(j/cols)*c.h/rows),ey=Math.floor((Math.floor(j/cols)+1)*c.h/rows),sum=[0,0,0],count=0;
+     for(var y=sy+2;y<ey-2;y+=4)for(var x=sx+2;x<ex-2;x+=4){var p=(y*c.w+x)*4;sum[0]+=pixels[p];sum[1]+=pixels[p+1];sum[2]+=pixels[p+2];count++;}
+     var avg=sum.map(function(v){return Math.round(v/count);});zones.push(avg);avg.forEach(function(v,k){maxError=Math.max(maxError,Math.abs(v-expected[j][k]));});
+    }
+    var sig=JSON.stringify(zones);if(sig!==previous){changed++;previous=sig;}
+    var ms=(window.performance&&performance.now?performance.now():Date.now())-t;total+=ms;maxMs=Math.max(maxMs,ms);frames++;
+    if(!pending&&(frames===1||frames%3===0)){
+     pending=true;sent++;postJson('pipeline-frame',{id:id,seq:seq++,zones:zones},function(e){pending=false;if(stopped)return;if(e){errors++;failed++;}else acked++;if(ending)complete();});
+    }
+    if(Date.now()-started>=3400){ending=true;if(!pending)complete();return;}
+    status.textContent='Pipeline '+(index+1)+'/9 | '+c.w+'x'+c.h+' | '+c.n+' zones | '+frames+' frames';
+    raf=requestAnimationFrame(frame);
+   }catch(e){finish(e);}
+  }
+  frame();
+ }
+ try{
+  if(!src||!ctx)throw Error('Canvas unavailable');
+  watchdog=setTimeout(function(){finish(Error('Pipeline timeout'));},90000);
+  loadProductScript(function(){if(stopped)return;product=productInfoRead();postJson('pipeline-start',{},function(e,data){if(stopped)return;if(e){finish(e);return;}id=data.id;next();});});
+ }catch(e){finish(e);}
+}
+document.getElementById('pipeline').onclick=runPipeline;
+document.getElementById('outputTest').onclick=function(){
+ postJson('output-test',{},function(e){statusOutput(e);});
+ function statusOutput(e){document.getElementById('exportStatus').textContent=e?e.message:'Local simulation running for 3 minutes at 10 Hz. Close module, watch TV, reopen and export.';if(!e)load();}
+};
+
 function submitApis(done){
  var x=new XMLHttpRequest();
- x.open('POST','http://127.0.0.1:18780/ui-apis',true);x.timeout=5000;x.setRequestHeader('Content-Type','text/plain');
+ x.open('POST','http://127.0.0.1:18781/ui-apis',true);x.timeout=5000;x.setRequestHeader('Content-Type','text/plain');
  x.onload=function(){done(x.status===200);};x.onerror=x.ontimeout=function(){done(false);};x.send(JSON.stringify(apiAvailability()));
 }
 function monitor(){
  if(healthBusy)return;
  healthBusy=true;var x=new XMLHttpRequest(),status=document.getElementById('healthStatus');
- x.open('GET','http://127.0.0.1:18780/health?t='+Date.now(),true);x.timeout=4000;
+ x.open('GET','http://127.0.0.1:18781/health?t='+Date.now(),true);x.timeout=4000;
  function failed(){healthBusy=false;status.textContent='OFFLINE | Last contact: '+(lastGood?Math.round((Date.now()-lastGood)/1000)+' s ago':'never')+' | Report may be stale';}
  x.onerror=x.ontimeout=failed;
  x.onload=function(){try{
  if(x.status!==200)throw Error('HTTP '+x.status);
  var data=JSON.parse(x.responseText),i=data.serviceInfo;
- if(!i||data.version!=='0.5.8')throw Error('Version mismatch');
+ if(!i||data.version!=='0.5.9')throw Error('Version mismatch');
  var identity=i.pid+':'+i.startedAt, changed=lastIdentity!==null&&lastIdentity!==identity;
  lastIdentity=identity;lastGood=Date.now();healthBusy=false;
  status.textContent='ONLINE | PID '+i.pid+' | Uptime '+i.uptimeSeconds+' s | Heartbeat '+(data.heartbeat?data.heartbeat.ticks:'?')+(changed?' | Service restarted':'')+(saved?' | Cached report; refresh':'');
@@ -126,35 +202,37 @@ function render(){
  var lines=[(saved?'CACHED / STALE REPORT | ':'')+'Service: '+report.service+' | Version: '+report.version+' | Node: '+report.node+' | '+report.architecture];
  lines.push('Kernel: '+report.kernel+' | Node ABI: '+report.nodeAbi); if(report.network)lines.push('Network: '+(report.network.addresses||[]).map(function(a){return a.interface+' '+a.address;}).join(', ')+(report.network.error||'')); if(report.runtime){lines.push('Runtime: '+report.runtime.status+' | '+report.runtime.stage);(report.runtime.checks||[]).forEach(function(c){lines.push('  '+c.name+': '+(c.ok?'OK':'FAIL')+' '+(c.error||JSON.stringify(c.value===undefined?'':c.value)));});} if(report.serviceInfo){lines.push('Build: '+report.serviceInfo.buildId+' | PID: '+report.serviceInfo.pid+' | Uptime: '+report.serviceInfo.uptimeSeconds+' s');}
  if(report.uiApis){lines.push('Public API availability (presence only):');Object.keys(report.uiApis).forEach(function(k){lines.push('  '+k+': '+(report.uiApis[k]?'present':'not exposed'));});} if(report.feasibility)lines.push('Color test: '+JSON.stringify(report.feasibility));
+ if(report.pipeline){lines.push('Pipeline: '+report.pipeline.received+' RGB frames received; gaps '+report.pipeline.gaps);(report.pipeline.summary||[]).forEach(function(c){lines.push('  '+c.width+'x'+c.height+' / '+c.zones+' zones: '+c.fps+' fps | '+c.meanProcessingMs+' ms | RGB error '+c.maxChannelError+' | ACK '+c.acked+'/'+c.sent);});if(report.pipeline.productApi)lines.push('Product API: '+JSON.stringify(report.pipeline.productApi));}
+ if(report.outputTest)lines.push('Local output simulation: '+report.outputTest.ticks+' ticks | max gap '+report.outputTest.maxGapMs+' ms | '+(report.outputTest.endedAt?'completed':'running'));
  if(report.backgroundTest)lines.push('Background: '+JSON.stringify(report.backgroundTest));
- try{var base=JSON.parse(localStorage.getItem('ambilight-058-background')||'null');if(base&&report.serviceInfo)lines.push('Saved background baseline: '+JSON.stringify(base)+' | Same service: '+(base.service.pid===report.serviceInfo.pid&&base.service.startedAt===report.serviceInfo.startedAt));}catch(e){}
+ try{var base=JSON.parse(localStorage.getItem('ambilight-059-background')||'null');if(base&&report.serviceInfo)lines.push('Saved background baseline: '+JSON.stringify(base)+' | Same service: '+(base.service.pid===report.serviceInfo.pid&&base.service.startedAt===report.serviceInfo.startedAt));}catch(e){}
  if(report.elf)lines.push('Video enhance: '+report.elf.symbolCount+' symbols');
  (report.families||[]).forEach(function(f){lines.push(f.family+': '+f.completeSymbols);});
  (report.captureLibraries||[]).forEach(function(l){
- lines.push(l.path+' : '+(l.exists?'found':'missing'));
+ lines.push(l.path+' : '+(l.realPath?'found':'missing'));
  if(l.error)lines.push('  Error: '+l.error);
- if(l.exists&&!l.error){lines.push('  Symbols: '+l.symbolCount+' | VideoMain: '+l.hasVideoMain);lines.push('  ELF: '+l.elfClass+' | Machine: '+l.machine+' | SONAME: '+l.soname); (l.dependencies||[]).forEach(function(d){lines.push('  Dependency: '+d.name+' | '+(d.standardPaths.length?'found':'not in standard paths'));});}
+ if(l.realPath&&!l.error){lines.push('  Symbols: '+l.symbolCount+' | VideoMain: '+l.hasVideoMain);lines.push('  ELF: '+l.elfClass+' | Machine: '+l.machine+' | SONAME: '+l.soname); (l.dependencies||[]).forEach(function(d){lines.push('  Dependency: '+d.name+' | '+(d.standardPaths.length?'found':'not in standard paths'));});}
  });
  if(report.error)lines.push('Error: '+report.error);
  out.textContent=full?JSON.stringify(report,null,2):lines.join('\n');
  out.scrollTop=0;
 }
-function load(){var x=new XMLHttpRequest();if(!report)out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18780/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;saved=false;lastGood=Date.now();remember();render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){attempts++;if(report){saved=true;render();}else out.textContent='Service unavailable on port 18780 (attempt '+attempts+')';if(attempts<8)setTimeout(load,1500);};x.send();}
+function load(){var x=new XMLHttpRequest();if(!report)out.textContent='Connecting to service...';x.open('GET','http://127.0.0.1:18781/?t='+Date.now(),true);x.timeout=15000;x.onload=function(){try{if(x.status!==200)throw Error('HTTP '+x.status);report=JSON.parse(x.responseText);attempts=0;saved=false;lastGood=Date.now();remember();render();}catch(e){out.textContent=e.message;}};x.onerror=x.ontimeout=function(){attempts++;if(report){saved=true;render();}else out.textContent='Service unavailable on port 18781 (attempt '+attempts+')';if(attempts<8)setTimeout(load,1500);};x.send();}
 function health(){
  var x=new XMLHttpRequest(), s=document.getElementById('exportStatus');
- x.open('GET','http://127.0.0.1:18780/health?t='+Date.now(),true);
+ x.open('GET','http://127.0.0.1:18781/health?t='+Date.now(),true);
  x.timeout=5000;
  x.onload=function(){s.textContent+=' | Health: '+x.responseText;};
  x.onerror=x.ontimeout=function(){s.textContent+=' | Health unavailable';};x.send();
 }
 function exportReport(){
- var baseline=null;try{baseline=JSON.parse(localStorage.getItem('ambilight-058-background')||'null');}catch(e){}
+ var baseline=null;try{baseline=JSON.parse(localStorage.getItem('ambilight-059-background')||'null');}catch(e){}
  if(baseline){postJson('background-observation',baseline,function(err){if(err){document.getElementById('exportStatus').textContent='Baseline submission failed: '+err.message;return;}exportNow();});}else exportNow();
 }
 function exportNow(){
  var x=new XMLHttpRequest(), status=document.getElementById('exportStatus');
  status.textContent='Starting temporary LAN export...';
- x.open('POST','http://127.0.0.1:18780/export',true);
+ x.open('POST','http://127.0.0.1:18781/export',true);
  x.setRequestHeader('Content-Type','text/plain');
  x.timeout=15000;
  x.onload=function(){try{var r=JSON.parse(x.responseText);status.textContent=r.url?'Open on PC (max 5 min): '+r.url+' | Self-test: '+r.selfTest:(r.error||r.status||'Unknown response');}catch(e){status.textContent=e.message;}};
@@ -164,7 +242,7 @@ function exportNow(){
 var runtimeButton=document.getElementById('runtime'), runtimePolls=0;
 function runtimeRequest(method){
  var x=new XMLHttpRequest(),status=document.getElementById('exportStatus');
- x.open(method,'http://127.0.0.1:18780/runtime?t='+Date.now(),true);
+ x.open(method,'http://127.0.0.1:18781/runtime?t='+Date.now(),true);
  x.timeout=5000;
  if(method==='POST')x.setRequestHeader('Content-Type','text/plain');
  x.onload=function(){try{
@@ -181,7 +259,7 @@ runtimeButton.onclick=function(){runtimePolls=0;runtimeButton.disabled=true;docu
 document.getElementById('export').onclick=exportReport;
 document.getElementById('refresh').onclick=function(){attempts=0;load();};
 document.getElementById('toggle').onclick=function(){full=!full;this.textContent=full?'Summary':'Full report';render();};
-var menu=['refresh','toggle','runtime','videoTest','background','export','close'].map(function(id){return document.getElementById(id);});
+var menu=['refresh','toggle','runtime','videoTest','pipeline','outputTest','background','export','close'].map(function(id){return document.getElementById(id);});
 function closeModule(){
  var status=document.getElementById('exportStatus');
  if(history.length>1){history.back();return;}
