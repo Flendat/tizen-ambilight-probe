@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 
-const PORT = 18781;
+const PORT = 18782;
 const os = require('os');
 
 
@@ -236,7 +236,7 @@ function startRuntime(res){
  },500);
 }
 
-const BUILD_ID='059-pipeline-1';
+const BUILD_ID='060-compatibility-1';
 const startedAt=Date.now();
 let uiApis=null, feasibility=null, backgroundTest=null, backgroundObservation=null;
 const heartbeat={ticks:0,lastAt:Date.now(),maxGapMs:0};
@@ -340,8 +340,78 @@ function startOutputTest(){
  };
  outputTimer=setInterval(tick,100);return outputTest;
 }
+// Read-only compatibility inventory. Fixed paths; no loading, execution or API calls.
+function compatibilityFile(path){
+ const item={path:path,status:'unknown',kind:null,size:null,format:null,machine:null,managedAssemblyHeader:null};
+ let fd=null;
+ try{
+  const st=fs.statSync(path);
+  item.kind=st.isFile()?'file':st.isDirectory()?'directory':'other';
+  item.size=st.size;item.status='present';
+  if(item.kind!=='file')return item;
+  fd=fs.openSync(path,'r');
+  const b=Buffer.alloc(4096),n=fs.readSync(fd,b,0,b.length,0);
+  item.headerReadable=true;
+  if(n>=20&&b[0]===127&&b[1]===69&&b[2]===76&&b[3]===70){
+   item.format=b[4]===1?'ELF32':b[4]===2?'ELF64':'ELF';
+   if(b[5]===1||b[5]===2)item.machine=b[5]===1?b.readUInt16LE(18):b.readUInt16BE(18);
+  }else if(n>=64&&b[0]===77&&b[1]===90){
+   item.format='MZ';
+   const p=b.readUInt32LE(60);
+   if(p<=n-24&&b.readUInt32LE(p)===0x4550){
+    item.format='PE';item.machine=b.readUInt16LE(p+4);
+    const opt=p+24,sz=b.readUInt16LE(p+20);
+    if(sz>=2&&opt+2<=n){
+     const magic=b.readUInt16LE(opt),dir=magic===0x10b?96:magic===0x20b?112:null;
+     if(dir!==null){
+      item.format=magic===0x10b?'PE32':'PE32+';
+      if(sz>=dir+120&&opt+dir+120<=n){
+       const count=b.readUInt32LE(opt+dir-4);
+       item.managedAssemblyHeader=count>14&&b.readUInt32LE(opt+dir+112)!==0&&b.readUInt32LE(opt+dir+116)!==0;
+      }
+     }
+    }
+   }
+  }else item.format='other';
+ }catch(e){
+  if(item.status==='present'){item.headerReadable=false;item.headerError=e.code||String(e.message);}
+  else{item.status=e.code==='ENOENT'||e.code==='ENOTDIR'?'not found':e.code==='EACCES'||e.code==='EPERM'?'access denied':'error';item.error=e.code||String(e.message);}
+ }finally{if(fd!==null){try{fs.closeSync(fd);}catch(e){}}}
+ return item;
+}
+function runtimeDirectory(path){
+ const item={path:path,status:'unknown',versions:[]};
+ try{
+  const entries=fs.readdirSync(path);
+  item.status='readable';
+  item.versions=entries.filter(function(n){return /^v?[0-9]+(?:[.][0-9]+){1,3}(?:[-+][A-Za-z0-9.-]+)?$/.test(n);}).sort().slice(0,40);
+ }catch(e){item.status=e.code==='ENOENT'||e.code==='ENOTDIR'?'not found':e.code==='EACCES'||e.code==='EPERM'?'access denied':'error';item.error=e.code||String(e.message);}
+ return item;
+}
+function compatibilityInventory(){
+ const files=[
+  '/usr/share/dotnet.tizen/framework/Tizen.TV.System.ContentAnalysis.dll',
+  '/usr/share/dotnet.tizen/framework/Tizen.TV.System.dll',
+  '/usr/share/dotnet.tizen/framework/Tizen.dll',
+  '/usr/lib/libcapi-video-capture.so',
+  '/usr/lib/libcapi-video-capture.so.0',
+  '/lib/libcapi-video-capture.so',
+  '/usr/share/dotnet.tizen/framework/System.Private.CoreLib.dll',
+  '/usr/share/dotnet.tizen/framework/libcoreclr.so',
+  '/usr/share/dotnet/dotnet'
+ ].map(compatibilityFile);
+ const runtimeDirectories=[
+  '/usr/share/dotnet.tizen',
+  '/usr/share/dotnet.tizen/framework',
+  '/usr/share/dotnet/shared/Microsoft.NETCore.App',
+  '/usr/share/dotnet.tizen/shared/Microsoft.NETCore.App'
+ ].map(runtimeDirectory);
+ return {checkedAt:Date.now(),mode:'read-only fixed path and header inventory',files:files,runtimeDirectories:runtimeDirectories,limitations:['Not found means only the tested path was not found.','PE machine alone does not determine the target architecture of managed IL.','Version directory names are hints, not a running runtime version.','Presence and readable headers do not establish support, permissions or API usability.'],nativeLibrariesLoaded:false,apiMethodsCalled:false,runtimeExecuted:false};
+}
+
 function compactReport(){
  const r=makeReport(),seen={};
+ r.compatibility=compatibilityInventory();
  r.captureLibraries=(r.captureLibraries||[]).filter(function(l){if(!l.exists)return false;const key=l.realPath||l.path;if(seen[key])return false;seen[key]=true;return true;}).map(function(l){
  return {path:l.path,realPath:l.realPath,elfClass:l.elfClass,machine:l.machine,symbolCount:l.symbolCount,hasVideoMain:l.hasVideoMain,error:l.error||null,missingDirectDependencies:(l.dependencies||[]).filter(function(d){return !d.standardPaths.length;}).map(function(d){return d.name;})};
  });
@@ -352,7 +422,7 @@ function compactReport(){
 function makeReport() {
   const report = {
     service: 'running',
-    version: '0.5.9',
+    version: '0.6.0',
     node: process.version,
     architecture: process.arch,
     platform: process.platform,
@@ -521,7 +591,7 @@ function stopExport() {
   try {old.server.close();} catch(e) {}
 }
 function state() {
-  return {version:'0.5.9',service:'running',serviceInfo:serviceInfo(),runtimeStatus:runtime.status,heartbeat:heartbeat,backgroundTest:backgroundState(),network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
+  return {version:'0.6.0',service:'running',serviceInfo:serviceInfo(),runtimeStatus:runtime.status,heartbeat:heartbeat,backgroundTest:backgroundState(),network:networkInfo(),lan:lan?lan.status:'off',lastError:lastError};
 }
 function startExport(res) {
   if (lan) stopExport();
@@ -539,7 +609,7 @@ function startExport(res) {
     stage='listen';
     const srv=http.createServer(function(req,reply){
       if (!lan || lan.server!==srv || Date.now()>lan.expires || req.method!=='GET'||req.url!==path){reply.writeHead(404);reply.end();return;}
-      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.5.9.json"'});
+      reply.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store','Content-Disposition':'attachment; filename="ambilight-probe-0.6.0.json"'});
       reply.end(snapshot);
     });
     const current={server:srv,status:'starting',url:null,timer:null,expires:Date.now()+300000};
@@ -613,4 +683,4 @@ const server=http.createServer(function(req,res){
   try{json(res,200,compactReport());}catch(e){json(res,500,{error:e.message});}
 });
 server.on('error',function(e){console.error('[Probe] '+e.message);});
-server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.5.9 listening '+PORT);});
+server.listen(PORT,'127.0.0.1',function(){console.log('[Probe] v0.6.0 listening '+PORT);});
